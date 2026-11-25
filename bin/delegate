@@ -2520,7 +2520,7 @@ cmd_doctor() {
       || res=""     # a failed probe is reported below; it must not skip the cleanup (set -e)
     docker network disconnect -f "$(svc_net)" "$EGRESS_NAME" >/dev/null 2>&1 || true
     docker network rm "$(svc_net)" >/dev/null 2>&1 || true
-    set -- $res ${1:+"$1"}
+    set -- ${res:-000 000 000 000 000} ${1:+"$1"}   # a probe that never ran reports 000s, never trips set -u
     if [ "$1" = 200 ] && [ "$2" != 000 ] && [ "$3" != 200 ] && [ "$4" = 403 ] && [ "$5" = 000 ]; then
       echo "egress:   filtered ok (model 200, registry $2, LAN blocked, metadata 403, direct route none)"
     else
