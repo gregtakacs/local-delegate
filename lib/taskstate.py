@@ -18,10 +18,12 @@ which the harness wrote from that same parse.
 """
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from unicodedata import combining, east_asian_width
 
@@ -99,6 +101,120 @@ def meta_env(task_dir):
             v = v.replace("\\ ", " ")
         out[k] = v
     return out
+
+
+# ------------------------------------------------------------------------- caller ----
+# WHO started a task or a chain: captured from the caller's own environment at the moment of the
+# start (never on a resume), flat in a task's meta.env, nested in a chain's state. These fields
+# are the whole record — nothing else about the caller is kept, and a value outside its shape is
+# dropped rather than stored, so no token, socket or password can ride in on a hostile or
+# coincidental environment. An id (a session, a Remote Control session) is a plain token of at
+# most 128 characters; an entrypoint and a project are plain names of at most 64.
+CALLER_KINDS = ("claude-code", "opencode", "shell")
+CALLER_FIELDS = ("kind", "entrypoint", "session", "remote_session", "project", "cwd", "started_at")
+# the meta.env key each field is stored under (bin/delegate's caller_capture writes these)
+CALLER_ENV = {"kind": "CALLER_KIND", "entrypoint": "CALLER_ENTRYPOINT", "session": "CALLER_SESSION",
+              "remote_session": "CALLER_REMOTE_SESSION", "project": "CALLER_PROJECT",
+              "cwd": "CALLER_CWD", "started_at": "CALLER_STARTED_AT"}
+_CALLER_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_CALLER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")   # no leading dash
+_CALLER_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+_CALLER_UNSAFE = re.compile(r"[\x00-\x1f\x7f\\]")   # control characters, or a backslash
+_CALLER_PATH_MAX = 4096
+
+
+def _caller_field(field, value):
+    """One caller field as the record keeps it, or "" when it cannot be trusted. Nothing with a
+    control character or a backslash in it is stored at all: the value has to survive a
+    `printf %q` into meta.env, a JSON file and a printed line unchanged, and those are exactly the
+    characters that make that round trip lossy. `kind` is not checked here: an unknown kind voids
+    the whole record (see `_caller_record`)."""
+    v = value if isinstance(value, str) else ""
+    if not v or _CALLER_UNSAFE.search(v) or len(v) > _CALLER_PATH_MAX:
+        return ""
+    if field in ("session", "remote_session"):
+        return v if _CALLER_ID.fullmatch(v) else ""
+    if field in ("entrypoint", "project"):
+        return v if _CALLER_NAME.fullmatch(v) else ""
+    if field == "cwd":
+        return v if v.startswith("/") else ""           # an absolute path, from getcwd/pwd -P
+    if field == "started_at":
+        return v if _CALLER_TIME.fullmatch(v) else ""    # an ISO-8601 instant, either offset form
+    return ""
+
+
+def _caller_record(fields):
+    """The caller dict from one dict of candidate values, or None: fields nobody named are left
+    out (absent = unknown), a field with an unusable value is left out too, and a caller with no
+    known kind has no record at all. A shell caller has no session, whatever its environment
+    happens to carry — the session belongs to a harness, not to a terminal."""
+    if not isinstance(fields, dict):
+        return None
+    kind = fields.get("kind") if fields.get("kind") in CALLER_KINDS else ""
+    if not kind:
+        return None
+    out = {"kind": kind}
+    for field in CALLER_FIELDS:
+        if field == "kind" or (kind == "shell" and field in ("entrypoint", "session", "remote_session")):
+            continue
+        v = _caller_field(field, fields.get(field))
+        if v:
+            out[field] = v
+    return out
+
+
+def caller_record(env, cwd=None, started_at=None):
+    """The caller of a run, read from an environment mapping at the moment it started — the mirror
+    of bin/delegate's `caller_capture`, and the one definition of the shape. `cwd` and `started_at`
+    are the caller's working directory and the start's instant, taken here when the caller of this
+    function does not pass them. Claude Code wins when both harnesses speak: it is then the inner,
+    direct caller (a claude run inside an OpenCode terminal). `remote_session` is the Claude Remote
+    Control session this one is driven from, readable at https://claude.ai/code/<remote_session>."""
+    # any mapping of names to values: `os.environ` is one, and it is not a `dict` subclass
+    env = env if isinstance(env, Mapping) else {}
+
+    def g(name):
+        v = env.get(name)
+        return v if isinstance(v, str) else ""
+
+    if g("CLAUDECODE"):
+        kind, entry = "claude-code", g("CLAUDE_CODE_ENTRYPOINT")
+        session, remote = g("CLAUDE_CODE_SESSION_ID"), g("CLAUDE_CODE_BRIDGE_SESSION_ID")
+    elif g("OPENCODE_SESSION_ID"):
+        kind, session, entry, remote = "opencode", g("OPENCODE_SESSION_ID"), "", ""
+    else:
+        kind, session, entry, remote = "shell", "", "", ""
+    if cwd is None:
+        try:
+            cwd = os.getcwd()
+        except OSError:                                       # a deleted cwd: nothing known
+            cwd = ""
+    if started_at is None:
+        started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return _caller_record({"kind": kind, "entrypoint": entry, "session": session,
+                           "remote_session": remote, "project": g("CODEHUB_PROJECT"),
+                           "cwd": cwd, "started_at": started_at})
+
+
+def task_caller(meta):
+    """The caller record a task's meta.env carries, or None when it carries nothing: a task from
+    before the field, or one whose environment said nothing usable. Re-validated on read — meta.env
+    is a plain file other code writes, so a reader must not trust what it finds in it."""
+    if not isinstance(meta, dict):
+        return None
+    return _caller_record({f: meta.get(k) for f, k in CALLER_ENV.items()})
+
+
+def caller_line(caller):
+    """The caller record as one line for a human reader: `claude-code session=… project=…`.
+    `unknown` when there is no record, which is what an old task's or chain's state says."""
+    if not caller:
+        return "unknown"
+    parts = [caller.get("kind") or "?"]
+    for field in ("entrypoint", "session", "remote_session", "project", "cwd", "started_at"):
+        if caller.get(field):
+            parts.append(f"{field}={caller[field]}")
+    return " ".join(parts)
 
 
 # --------------------------------------------------------------------- the project ----
@@ -359,6 +475,9 @@ def state(task_dir, now=None, state_dir=None):
         "running": status == "running", "interrupted": status == "interrupted",
         "worktree": worktree, "branch": meta.get("BRANCH") or "", "repo": meta.get("REPO") or "",
         "project": task_project(meta), "git_common": meta.get("GIT_COMMON") or "",
+        # who started this task (null = unknown: a task whose meta.env predates the field, or one
+        # started from a plain shell by someone who set nothing the record keeps)
+        "caller": task_caller(meta),
         "model": meta.get("MODEL") or "", "verify": meta.get("VERIFY") or "",
         "elapsed": elapsed, "steps": steps, "tool_calls": tools, "tool_errors": failed,
         "output_tokens": out_t, "input_tokens": in_t,

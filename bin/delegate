@@ -8,7 +8,7 @@
 set -euo pipefail
 
 DELEGATE_HOME=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
-VERSION=0.9.11
+VERSION=0.9.12
 
 die()  { echo "delegate: $*" >&2; exit 1; }
 warn() { echo "delegate: $*" >&2; }
@@ -377,6 +377,11 @@ load_task() {
   READS=${READS:-}; GITHUB=${GITHUB:-0}; EGRESS=${EGRESS:-$DELEGATE_EGRESS}; WT_GITDIR=${WT_GITDIR:-}
   ORB_FILE=${ORB_FILE:-}; ORB_LABEL=${ORB_LABEL:-}; ORB_BASE_MAC=${ORB_BASE_MAC:-}; ORB_SERIAL=${ORB_SERIAL:-}; ORB_IP=${ORB_IP:-}; ORB_FLASH=${ORB_FLASH:-0}
   HERE=${HERE:-0}; RAW=${RAW:-0}; GRANTS=${GRANTS:-}; ALLOW=${ALLOW:-}
+  # the caller record (absent = unknown, as every task from before it reads): defaulted here so
+  # `caller_brief` and anything else that prints it can source an old meta.env without `set -u`
+  CALLER_KIND=${CALLER_KIND:-}; CALLER_ENTRYPOINT=${CALLER_ENTRYPOINT:-}; CALLER_SESSION=${CALLER_SESSION:-}
+  CALLER_REMOTE_SESSION=${CALLER_REMOTE_SESSION:-}; CALLER_PROJECT=${CALLER_PROJECT:-}
+  CALLER_CWD=${CALLER_CWD:-}; CALLER_STARTED_AT=${CALLER_STARTED_AT:-}
   [ -n "${RUNNER:-}" ] && DELEGATE_RUNNER=$RUNNER
   # The image this task runs in: the caller's explicit one, else the one recorded at run, else
   # (a task from before IMAGE was recorded) its repo's own, else the base.
@@ -398,6 +403,69 @@ orchestrator_of() { # -> "HARNESS SESSION_ID" of the session that delegates, or 
   else return 0; fi
   [[ "$id" =~ ^[A-Za-z0-9_.-]{1,128}$ ]] || return 0
   printf '%s %s' "$h" "$id"
+}
+
+# WHO started this run, recorded once at the start (`delegate run`, a fresh `delegate chain`) and
+# never rewritten by a resume: kind, its session, the Claude Remote Control session driving it, the
+# caller's project name, its working directory, the instant. `delegate report`, `delegate chain
+# --status` and the state JSON read it back; lib/taskstate.py's `caller_record` is the same shape in
+# python. Only the variables named below are ever read, and only through the shape checks that
+# follow: a token, a messaging socket, a server password or any other environment value is not.
+caller_shape() { # VALUE REGEX -> 0 only when the value is a plain string of that shape. A control
+                 # character or a backslash rules it out before the match: glibc lets a trailing
+                 # `$` match just before a final newline, and the value has to survive `printf %q`
+                 # into meta.env, a JSON file and a printed line unchanged.
+  local v=$1
+  [[ "$v" != *[[:cntrl:]]* && "$v" != *[\\]* ]] || return 1
+  [[ "$v" =~ $2 ]]
+}
+
+caller_capture() { # -> the caller as `KEY<TAB>VALUE` lines (kind and started_at always; a field
+                   # with an unusable value is left out, never guessed at)
+  local kind entry="" session="" remote="" project="" cwd=""
+  local id_re='^[A-Za-z0-9_-]{1,128}$' name_re='^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$'
+  if [ -n "${CLAUDECODE:-}" ]; then           # Claude Code, the inner caller when both speak
+    kind=claude-code; entry=${CLAUDE_CODE_ENTRYPOINT:-}; session=${CLAUDE_CODE_SESSION_ID:-}
+    remote=${CLAUDE_CODE_BRIDGE_SESSION_ID:-}
+  elif [ -n "${OPENCODE_SESSION_ID:-}" ]; then
+    kind=opencode; session=${OPENCODE_SESSION_ID:-}
+  else
+    kind=shell
+  fi
+  caller_shape "$session" "$id_re"  || session=""
+  caller_shape "$remote"  "$id_re"  || remote=""
+  caller_shape "$entry"   "$name_re" || entry=""
+  project=${CODEHUB_PROJECT:-}
+  caller_shape "$project" "$name_re" || project=""
+  # A shell caller has no session: that belongs to a harness, not to a terminal.
+  [ "$kind" != shell ] || { entry=""; session=""; remote=""; }
+  cwd=$(pwd -P 2>/dev/null || true)
+  caller_shape "$cwd" '^/.*' || cwd=""            # an absolute path, no control characters
+  [ "${#cwd}" -le 4096 ] || cwd=""
+  printf 'CALLER_KIND\t%s\n' "$kind"
+  caller_emit CALLER_ENTRYPOINT "$entry"
+  caller_emit CALLER_SESSION "$session"
+  caller_emit CALLER_REMOTE_SESSION "$remote"
+  caller_emit CALLER_PROJECT "$project"
+  caller_emit CALLER_CWD "$cwd"
+  printf 'CALLER_STARTED_AT\t%s\n' "$(date -Is)"
+  return 0
+}
+
+caller_emit() { # KEY VALUE — one line, when the value is something worth recording
+  [ -n "${2:-}" ] && printf '%s\t%s\n' "$1" "$2"
+  return 0
+}
+
+caller_brief() { # -> the loaded task's caller as one line for `delegate report`, unknown when its
+                 # meta.env does not carry it (a task from before the field, or a bare shell start)
+  [ -n "${CALLER_KIND:-}" ] || { printf 'unknown'; return 0; }
+  local out=$CALLER_KIND f vn
+  for f in ENTRYPOINT SESSION REMOTE_SESSION PROJECT CWD STARTED_AT; do
+    vn=CALLER_$f
+    [ -n "${!vn:-}" ] && out="$out ${f,,}=${!vn}"
+  done
+  printf '%s' "$out"
 }
 
 launch_hash() { # -> the sha256 of the Bash tool call that launched this command, or nothing
@@ -1438,6 +1506,15 @@ cmd_run() {
     # work view groups delegated work under the orchestrating session by these two.
     local orch; orch=$(orchestrator_of)
     printf 'ORCH=%q\nORCH_SESSION=%q\n' "${orch%% *}" "${orch#* }"
+    # WHO started it (kind, its session, the Remote Control session driving it, its project, its
+    # cwd, when): recorded here, once, because this block runs only on a fresh task — `continue`,
+    # `verify`, `exec` and a chain's later rounds keep what is written. `delegate report`,
+    # `taskstate.py json` and `delegate chain --status` show it; lib/taskstate.py's CALLER_ENV
+    # names the mapping, and nothing outside these keys is ever taken from the caller's environment.
+    local ck cv
+    while IFS=$'\t' read -r ck cv; do
+      [ -n "$ck" ] && printf '%s=%q\n' "$ck" "$cv"
+    done < <(caller_capture)
   } > "$TASK_DIR/meta.env"
   mv "$gtmp" "$(grants_file)"
   lock_task
@@ -1778,6 +1855,11 @@ cmd_report() {
   local n=${2:-$(last_round)}
   [ -f "$TASK_DIR/rounds/$n/report.md" ] || die "no report for round $n"
   cat "$TASK_DIR/rounds/$n/report.md"
+  # who started this task, beside the report's own `files:`/`next:` lines: `unknown` for a task
+  # whose meta.env predates the record. The structured form is the state dict that
+  # `lib/taskstate.py json ID` prints (`delegate top`/`list`/`chain` all read that one); this line
+  # is for whoever is reading the report.
+  printf '\ncaller: %s\n' "$(caller_brief)"
 }
 
 cmd_diff() {
@@ -3127,6 +3209,7 @@ delegate — hand implementation work to a self-hosted coding model, then review
                                    --repo PATH: one project's tasks only, and no leads (they are not
                                    per project, and their names would leak other work)
   delegate chain PLAN.json [--check | --status | --clean | --wait] [--on-done CMD] [--on-step CMD]
+                                  --status also names the caller recorded when the chain started
   delegate wait PLAN.json [--timeout S]   block this process until the chain stops (run it in the background)
                                   run a planned slice unattended: each step on the previous step's
                                   branch, accepted only when done + verified, failures retried in-session

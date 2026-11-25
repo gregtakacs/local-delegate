@@ -870,6 +870,9 @@ def status(plan):
 
 def print_status(plan):
     print(f"chain {plan['name']}  ({plan['repo']}, from {plan['base']})")
+    # recorded when the chain started, by the run that started it (`unknown` before that field,
+    # or from a plain shell); the structured form is the `caller` object in its state file
+    print(f"  caller: {taskstate.caller_line((load_state(plan) or {}).get('caller'))}")
     for i, name, st, n in status(plan):
         print(f"  {i}. {name:<36} {st:<24} rounds {n}")
 
@@ -933,7 +936,12 @@ def run(plan):
     t0 = time.time()
     st = load_state(plan) or {}
     if st.get("finished") or not st.get("steps"):
-        st = {"name": plan["name"], "started": t0, "steps": {}}
+        # a fresh run, not a resume: this is where the chain records WHO started it (its cwd is
+        # the caller's, since the plan's steps run as children of this process). A resumed chain
+        # keeps the record of the run that started it, and a state file from before the field
+        # carries none — absent means unknown, and every reader below says so.
+        st = {"name": plan["name"], "started": t0, "steps": {},
+              "caller": taskstate.caller_record(os.environ)}
     st["steps"] = st.get("steps") or {}
     st["plan"] = plan["_path"]              # so `delegate top` can name the command that resumes it
     st["pid"] = os.getpid()                 # so `delegate wait` can tell a live runner from a dead one
