@@ -275,6 +275,15 @@ def retry_message(rep, tid, n, scope_paths=(), log="verify.log"):
     return f"The step is not accepted yet (status: {st}). Complete it per the spec and verify."
 
 
+def rescope_message(paths):
+    """The round after a plan edit widened the step's scope to cover what the gate refused."""
+    return ("The step's scope was corrected after your last round: these paths, which the scope gate "
+            "refused, are now inside this step's scope:\n" + "".join(f"  {p}\n" for p in paths)
+            + "\nKeep them as they are; do not revert them. Run the verify command again. If it passes, "
+              "finish with the closing block and STATUS: done; if it fails for another reason, fix "
+              "that in the code.\n\n" + CONTRADICTION)
+
+
 # ------------------------------------------------------------------------------ scope ----
 # A chain step's "only these files" rule is a plan field, not a grep at the end of a verify string:
 # the chain lints it against the spec at load, runs it as the FIRST thing inside the verify it hands
@@ -1161,6 +1170,24 @@ def run(plan):
                 die(f"{label} is BLOCKED and needs a decision: `delegate report {tid}` (QUESTIONS). "
                     f"Answer it with `delegate continue {tid} -m \"...\"`, then re-run the chain.", 3)
             scope_paths = scope_violations(tid, n) if stt == "done-but-verify-failed" and s.get("scope") else []
+            # The round was gated by the scope its task recorded; the plan may have been edited
+            # since (the fix this die below asks for). Paths the plan's scope admits NOW are not a
+            # violation: re-verify them under the plan's gate, not refuse them a second time.
+            rescoped = [p for p in scope_paths if re.fullmatch(scope_regex(s["scope"]), p)]
+            scope_paths = [p for p in scope_paths if p not in rescoped]
+            if rescoped and not scope_paths and rec.get("rescoped_round") != n:
+                rec["rescoped_round"] = n
+                save_state(plan, st)
+                note(f"{label}: the plan's scope now admits {', '.join(rescoped)} (round {n} was gated "
+                     f"by the scope its task started with) — re-verifying under the plan's scope")
+                msg_file = STATE / tid / "chain-retry.md"
+                msg_file.write_text(rescope_message(rescoped))
+                subprocess.run([DELEGATE, "continue", tid, str(msg_file),
+                                "--verify", step_verify(s, None if here else base),
+                                *step_verify_retries(plan, s),
+                                *(["--hard"] if cur_tier == "local-hard" else [])],
+                               stdout=subprocess.DEVNULL)
+                continue
             if scope_paths:
                 # A path the spec itself names: no round can fix that, only an edited plan can.
                 named = [p for p in scope_paths
@@ -1169,7 +1196,8 @@ def run(plan):
                     print_status(plan)
                     die(" ".join(f"{s['name']}: the scope gate refused {p}, which the spec names: the "
                                  f"plan's scope is wrong. Fix the step's \"scope\" in {plan['_path']} "
-                                 f"(delegate chain {plan['_path']} --check), then re-run the chain."
+                                 f"(delegate chain {plan['_path']} --check), then re-run the chain: it "
+                                 f"re-verifies this round under the edited scope."
                                  for p in named), 3)
             escalate = False
             round_args = ["--hard"] if cur_tier == "local-hard" else []

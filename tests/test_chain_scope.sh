@@ -417,6 +417,31 @@ check "a gate failure on a path the spec names is a plan bug: exit 3, one round,
 check "…and the message says the plan's scope is wrong and how to check it" \
   'grep -q "the plan.s scope is wrong" $T/c8 && grep -q "delegate chain .* --check" $T/c8'
 check "…naming the path the gate refused" 'grep -q "the scope gate refused hub/missed.py" $T/c8'
+check "…and saying the re-run re-verifies under the edited scope" 'grep -q "re-verifies this round under the edited scope" $T/c8'
+# the fix that message asks for: widen the plan's scope and re-run the chain on the same task
+cplan "$(step_json a docs/specs/bug.md '["hub/app.py","hub/missed.py"]')"
+python3 $here/lib/chain.py $T/plan.json > $T/c8r 2>&1; rc=$?
+check "a re-run after the plan's scope was widened re-verifies the round instead of refusing it again" \
+  '[ $rc = 0 ] && ! grep -q "scope is wrong" $T/c8r && [ "$(grep -c continue $DELEGATE_STATE/calls)" = 1 ] \
+   && grep -q "the plan.s scope now admits hub/missed.py" $T/c8r'
+check "…with the plan's new gate, which admits the path, not the one the task started with" \
+  'grep -q "hub/missed" $DELEGATE_STATE/continue-verify-a'
+check "…and tells the worker to keep the paths, not revert them" \
+  'grep -q "do not revert them" $DELEGATE_STATE/last-retry-a && ! grep -q "Revert them" $DELEGATE_STATE/last-retry-a'
+check "…and that round is not charged to the retry budget" \
+  'python3 -c "import json,sys;d=json.load(open(sys.argv[1]));assert d[\"steps\"][\"a\"][\"rescoped_round\"]==1" $DELEGATE_STATE/chains/c.json'
+# a widened scope that still misses one refused path changes nothing: the plan bug stands
+plangate hub/missed.py
+python3 $here/lib/chain.py $T/plan.json > /dev/null 2>&1
+printf '%s\n' 'DELEGATE-SCOPE: outside this step'"'"'s scope:' "DELEGATE-SCOPE:   hub/missed.py" "DELEGATE-SCOPE:   hub/app2.py" \
+  > $DELEGATE_STATE/repo-a/rounds/1/verify.log
+printf '# step a\n\n## Contract\n\nChange hub/missed.py and hub/app2.py.\n' > $T/repo/docs/specs/bug.md
+cplan "$(step_json a docs/specs/bug.md '["hub/app.py","hub/missed.py"]')"
+python3 $here/lib/chain.py $T/plan.json > $T/c8p 2>&1; rc=$?
+check "a widened scope that still misses a refused path the spec names stops again, naming only that path" \
+  '[ $rc = 3 ] && grep -q "the scope gate refused hub/app2.py" $T/c8p && ! grep -q "refused hub/missed.py" $T/c8p \
+   && ! grep -q continue $DELEGATE_STATE/calls'
+printf '# step a\n\n## Contract\n\nChange hub/missed.py, the module that pins the gate order.\n' > $T/repo/docs/specs/bug.md
 plangate hub/other.py
 python3 $here/lib/chain.py $T/plan.json > $T/c8b 2>&1; rc=$?
 check "a gate failure on a path the spec does not name is retried in-session, once" \
