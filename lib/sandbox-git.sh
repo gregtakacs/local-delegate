@@ -32,8 +32,11 @@ sec()  { echo "delegate sandbox: SECURITY: $*" >&2; exit 3; }
 # Not `diff.external=`: an empty value is not "off", git runs the empty string and every diff
 # fails; an external diff or a textconv can only run inside this container anyway. Any
 # owner accepted (the uid is the host user's; a userns remap would otherwise refuse everything).
+# no automatic gc or maintenance in here: their worktree prune would see every worktree outside
+# the sandbox's mounts as deleted (gc.worktreePruneExpire, 3 months by default) and drop it
 G=(git -c core.hooksPath=/dev/null -c core.fsmonitor=false
-   -c commit.gpgSign=false -c tag.gpgSign=false -c safe.directory='*')
+   -c commit.gpgSign=false -c tag.gpgSign=false -c safe.directory='*'
+   -c gc.auto=0 -c maintenance.auto=false -c gc.worktreePruneExpire=never)
 
 verify_mounts() {
   local line p want have n=0

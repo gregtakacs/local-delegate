@@ -8,7 +8,7 @@
 set -euo pipefail
 
 DELEGATE_HOME=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
-VERSION=0.9.16
+VERSION=0.9.17
 
 die()  { echo "delegate: $*" >&2; exit 1; }
 warn() { echo "delegate: $*" >&2; }
@@ -2213,7 +2213,11 @@ cmd_rm() {
   # last task: a container bind-mounts <DELEGATE_WORKTREES>/<project>, and removing the folder
   # under a live bind mount breaks it. Nothing here prunes an empty project folder.
   if [ -d "$WORKTREE" ]; then hgit worktree remove --force "$WORKTREE"; fi
-  hgit worktree prune
+  # `worktree remove` already dropped this task's own registration. A prune is the host's only:
+  # the sandbox sees the repository and <DELEGATE_WORKTREES>/<project> alone, so to its git every
+  # other worktree of the repository looks deleted, and a prune there dropped the registration of
+  # all of them (2026-11-29: 51 of the owner's worktrees, from one `rm` through a hub broker)
+  if ! untrusted; then hgit worktree prune; fi
   if [ "$delbranch" = 1 ]; then hgit branch -D "$BRANCH"; else note "kept branch $BRANCH (pass --delete-branch to drop it)"; fi
   fi
   if [ "$DELEGATE_RUNNER" = docker ] && command -v docker >/dev/null; then
