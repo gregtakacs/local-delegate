@@ -84,6 +84,23 @@ def tool_line(part, worktree):
     return tool, txt[:300], ok
 
 
+def event_seconds(raw):
+    """An event's time in seconds. opencode writes epoch milliseconds; Claude Code's stream writes an
+    ISO-8601 string. Anything else (missing, malformed, non-finite) is now."""
+    import math
+    from datetime import datetime
+    if isinstance(raw, bool):
+        return time.time()
+    if isinstance(raw, (int, float)) and math.isfinite(raw) and raw > 0:
+        return raw / 1000
+    if isinstance(raw, str) and 0 < len(raw) <= 64:
+        try:
+            return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return time.time()
+    return time.time()
+
+
 class State:
     def __init__(self, worktree):
         self.worktree = worktree
@@ -100,7 +117,7 @@ class State:
     def add(self, e):
         t = e.get("type")
         p = e.get("part") or {}
-        ts = (e.get("timestamp") or time.time() * 1000) / 1000
+        ts = event_seconds(e.get("timestamp"))
         if t == "tool_use":
             kind, txt, ok = tool_line(p, self.worktree)
             pid = p.get("id")
