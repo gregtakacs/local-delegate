@@ -8,7 +8,7 @@
 set -euo pipefail
 
 DELEGATE_HOME=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
-VERSION=0.9.13
+VERSION=0.9.14
 
 die()  { echo "delegate: $*" >&2; exit 1; }
 warn() { echo "delegate: $*" >&2; }
@@ -101,6 +101,12 @@ export DELEGATE_BASE_IMAGE=${DELEGATE_BASE_IMAGE:-$DELEGATE_IMAGE}
 : "${DELEGATE_EGRESS_IMAGE:=delegate-egress:local}"
 : "${DELEGATE_READ_PATHS:=}"
 : "${DELEGATE_GITHUB_TOKEN_FILE:=}"
+# The Claude workers (--worker sonnet | opus; docs/reference.md "Claude workers"). The token is the
+# only credential: a long-lived inference token from `claude setup-token`, in a file of mode 600
+# outside every repo. The model ids are config, never code.
+: "${DELEGATE_CLAUDE_TOKEN_FILE:=}"
+: "${DELEGATE_CLAUDE_SONNET:=}"
+: "${DELEGATE_CLAUDE_OPUS:=}"
 : "${DELEGATE_TOOLCALL_RETRIES:=3}"
 : "${DELEGATE_RULES_DIR:=$DELEGATE_HOME/opencode}"
 : "${DELEGATE_PROGRESS:=0}"          # 1: post live progress, plus each round's prompt and report, to
@@ -121,6 +127,7 @@ DELEGATE_STATE=$(expand "$DELEGATE_STATE")
 DELEGATE_LEDGER=$(expand "$DELEGATE_LEDGER")
 DELEGATE_RULES_DIR=$(expand "$DELEGATE_RULES_DIR")
 [ -n "$DELEGATE_GITHUB_TOKEN_FILE" ] && DELEGATE_GITHUB_TOKEN_FILE=$(expand "$DELEGATE_GITHUB_TOKEN_FILE")
+[ -n "$DELEGATE_CLAUDE_TOKEN_FILE" ] && DELEGATE_CLAUDE_TOKEN_FILE=$(expand "$DELEGATE_CLAUDE_TOKEN_FILE")
 case "$DELEGATE_UNTRUSTED_REPO" in 0|1) ;; *) die "DELEGATE_UNTRUSTED_REPO must be 0 or 1, not '$DELEGATE_UNTRUSTED_REPO'" ;; esac
 [ -n "$DELEGATE_SANDBOX_IMAGE" ] || DELEGATE_SANDBOX_IMAGE=$DELEGATE_IMAGE
 
@@ -377,6 +384,7 @@ load_task() {
   READS=${READS:-}; GITHUB=${GITHUB:-0}; EGRESS=${EGRESS:-$DELEGATE_EGRESS}; WT_GITDIR=${WT_GITDIR:-}
   ORB_FILE=${ORB_FILE:-}; ORB_LABEL=${ORB_LABEL:-}; ORB_BASE_MAC=${ORB_BASE_MAC:-}; ORB_SERIAL=${ORB_SERIAL:-}; ORB_IP=${ORB_IP:-}; ORB_FLASH=${ORB_FLASH:-0}
   HERE=${HERE:-0}; RAW=${RAW:-0}; GRANTS=${GRANTS:-}; ALLOW=${ALLOW:-}
+  WORKER=${WORKER:-local}      # the tier that works this task: local, local-hard, sonnet, opus
   # the caller record (absent = unknown, as every task from before it reads): defaulted here so
   # `caller_brief` and anything else that prints it can source an old meta.env without `set -u`
   CALLER_KIND=${CALLER_KIND:-}; CALLER_ENTRYPOINT=${CALLER_ENTRYPOINT:-}; CALLER_SESSION=${CALLER_SESSION:-}
@@ -626,7 +634,8 @@ svc_name() { printf 'delegate-%s-pg' "$ID"; }
 EGRESS_NAME=delegate-egress
 
 # every level's hosts: the egress proxy is shared, and a hard task must reach its own endpoint
-url_hosts() { local u; for u in $DELEGATE_BASE_URLS $DELEGATE_BASE_URLS_HARD; do printf '%s\n' "$u" | sed -E 's#^[a-z]+://([^/:]+).*#\1#'; done | sort -u; }
+# the model endpoints' hosts, plus Claude's API when a Claude worker is configured (one line: tests extract it)
+url_hosts() { local u; { for u in $DELEGATE_BASE_URLS $DELEGATE_BASE_URLS_HARD; do printf '%s\n' "$u" | sed -E 's#^[a-z]+://([^/:]+).*#\1#'; done; [ -z "${DELEGATE_CLAUDE_SONNET:-}${DELEGATE_CLAUDE_OPUS:-}" ] || echo api.anthropic.com; } | sort -u; }
 
 # --add-host flags for names only the host's resolver knows (LAN DNS, /etc/hosts, WSL): only
 # names that resolve to a PRIVATE address are pinned. Public names (e.g. behind Cloudflare)
@@ -851,8 +860,96 @@ verify_keep_note() { # LOG KEEP RC — after a failed verify: what it logged, an
   } >> "$log"
 }
 
+# ---- the usage dial (docs/specs/claude-worker-design.md B.2) --------------------------------
+# One setting, DELEGATE_BUDGET (frugal | balanced | fast, default balanced), in the user config.
+# It decides only `auto` steps (lib/route.py holds the rules; chains and `delegate run` both ask it).
+BUDGET_USAGE="usage: delegate budget [frugal | balanced | fast]
+  frugal    auto steps run local; on failure the hard model, then stop
+  balanced  auto steps run local; on failure the hard model, then one sonnet round, then stop  (default)
+  fast      auto steps run on sonnet; on failure one opus round, then stop
+  An explicit worker in a plan or on the command line is never moved by the dial."
+budget_dial() { # the dial now in force, or die in words (a bad value is fixed with `delegate budget balanced`)
+  local d=${DELEGATE_BUDGET:-balanced}; d=${d,,}
+  case "$d" in frugal|balanced|fast) printf '%s' "$d" ;;
+    *) die "DELEGATE_BUDGET is '$DELEGATE_BUDGET': the usage dial is frugal, balanced or fast (set it with: delegate budget balanced)" ;;
+  esac
+}
+cmd_budget() {
+  case $# in
+    0)
+      local d; d=$(budget_dial)
+      echo "budget: $d"
+      [ -z "${DELEGATE_CLAUDE_WEEKLY_USD:-}" ] || echo "weekly cap: \$$DELEGATE_CLAUDE_WEEKLY_USD (this week's Claude-worker spend: delegate usage --week)"
+      echo "set it with: delegate budget frugal | balanced | fast" ;;
+    1)
+      case "${1,,}" in
+        -h|--help) echo "$BUDGET_USAGE"; return 0 ;;
+        frugal|balanced|fast) ;;
+        *) die "delegate budget: the dial is frugal, balanced or fast, not '$1'" ;;
+      esac
+      local want=${1,,}
+      mkdir -p "$(dirname "$CONFIG_FILE")"
+      python3 -I - "$CONFIG_FILE" "$want" <<'PYB' || die "delegate budget: could not write $CONFIG_FILE"
+import os, re, sys
+path, dial = sys.argv[1:3]
+try:
+    lines = open(path, encoding="utf-8").read().splitlines()
+    mode = os.stat(path).st_mode & 0o777
+except FileNotFoundError:
+    lines, mode = [], 0o600                    # a new config may hold secrets: not world-readable
+out, done = [], False
+for ln in lines:
+    if re.match(r"\s*(export\s+)?DELEGATE_BUDGET=", ln):
+        if not done:
+            out.append(f"DELEGATE_BUDGET={dial}")
+            done = True                         # the first live line is replaced; any repeat is dropped
+        continue
+    out.append(ln)
+if not done:
+    out.append(f"DELEGATE_BUDGET={dial}")
+tmp = f"{path}.tmp.{os.getpid()}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+os.replace(tmp, path)
+PYB
+      echo "budget: $want (written to $CONFIG_FILE)" ;;
+    *) die "$BUDGET_USAGE" ;;
+  esac
+}
+# route_start WORKER [--xhigh]: the tier a step starts on, as "TIER<TAB>REASON" (lib/route.py). A
+# refusal (a bad dial or cap, an explicit Claude tier that is not configured, the weekly cap reached)
+# prints its words and returns its exit code (2 / 3).
+route_start() {
+  DELEGATE_STATE=$DELEGATE_STATE DELEGATE_LEDGER=$DELEGATE_LEDGER python3 -I "$DELEGATE_HOME/lib/route.py" start --worker "$@"
+}
+
+# ---- the Claude worker tiers (sonnet, opus) -----------------------------------------------------
+claude_tier() { case "${WORKER:-local}" in sonnet|opus) return 0 ;; *) return 1 ;; esac; }
+claude_model() { case "$1" in sonnet) printf '%s' "$DELEGATE_CLAUDE_SONNET" ;; opus) printf '%s' "$DELEGATE_CLAUDE_OPUS" ;; esac; }
+claude_launcher() { [ "$DELEGATE_RUNNER" = docker ] && echo /opt/delegate/lib/delegate-claude.sh || echo "$DELEGATE_HOME/lib/delegate-claude.sh"; }
+claude_token_py() { python3 -I "$DELEGATE_HOME/lib/claude-token.py" "$@"; }
+# Everything a Claude round needs, checked BEFORE a worktree, a container or the CLI exists: the
+# model id is configured, the CLI is there (native), the token file is a usable one. The message
+# says what is wrong and never what the file holds.
+claude_preflight() { # TIER
+  local m; m=$(claude_model "$1")
+  [ -n "$m" ] || die "--worker $1: DELEGATE_CLAUDE_${1^^} (the model id) is not set (edit $CONFIG_FILE)"
+  claude_token_py check "$DELEGATE_CLAUDE_TOKEN_FILE" || die "--worker $1: the Claude token file is unusable (see above)"
+  [ "$DELEGATE_RUNNER" != native ] || command -v claude >/dev/null || die "--worker $1: DELEGATE_RUNNER=native but claude is not on PATH"
+}
+# The harness-side scrub: whatever a worker echoed, the token (and anything shaped like one) is
+# gone from the round's stream, stderr and the CLI's own session store before anything reads them.
+claude_redact() { # RD
+  claude_tier || return 0
+  claude_token_py redact "$DELEGATE_CLAUDE_TOKEN_FILE" "$1/events.jsonl" "$1/stderr.log" "$TASK_DIR/home/.claude" \
+    || warn "could not scrub the Claude token from round output ($1); read it with care"
+}
+
 run_worker() {
   local tag=$1; shift
+  # the token goes to the worker's own round only (r<N>, r<N>n): never to a verify or an exec
+  CLAUDE_RUN=0; if claude_tier && [[ $tag == r* ]]; then CLAUDE_RUN=1; fi
   ensure_grants
   local home="$TASK_DIR/home" evidence="$TASK_DIR/evidence"
   mkdir -p "$home" "$evidence"
@@ -906,6 +1003,14 @@ run_worker_docker() {
     [ -r "$DELEGATE_GITHUB_TOKEN_FILE" ] || die "--github: DELEGATE_GITHUB_TOKEN_FILE not readable: ${DELEGATE_GITHUB_TOKEN_FILE:-unset}"
     args+=(-v "$DELEGATE_GITHUB_TOKEN_FILE:/run/secrets/github_token:ro" -e DELEGATE_GITHUB=1)
   fi
+  claude_tier && args+=(-e DELEGATE_NO_OPENCODE=1)
+  if [ "${CLAUDE_RUN:-0}" = 1 ]; then
+    # The token's file, read-only; the entrypoint turns it into CLAUDE_CODE_OAUTH_TOKEN inside the
+    # box. The token itself is on no line here (so not in `ps`, `docker inspect` or a log).
+    args+=(-v "$DELEGATE_CLAUDE_TOKEN_FILE:/run/secrets/claude_token:ro"
+           -v "$DELEGATE_HOME/lib/delegate-claude.sh:/opt/delegate/lib/delegate-claude.sh:ro"
+           -e DELEGATE_WORKER=claude -e "DELEGATE_CLAUDE_MODEL=$MODEL")
+  fi
   # shellcheck disable=SC2206
   local extra=($DELEGATE_DOCKER_ARGS)
   # The three repo paths. An untrusted repo's party can swap any of them for a symlink, and docker
@@ -944,16 +1049,18 @@ run_worker_docker() {
 run_worker_native() {
   local home=$1 evidence=$2 dburl=$3; shift 3
   local cfg="$home/.config/opencode"
-  rm -rf "$cfg"; mkdir -p "$cfg"
-  cp -r "$DELEGATE_RULES_DIR/rules" "$DELEGATE_RULES_DIR/plugins" "$cfg/"
-  cp "$DELEGATE_RULES_DIR/delegate-rules.md" "$cfg/"
-  DELEGATE_BASE_URL="$BASE_URL" DELEGATE_MODEL="$MODEL" DELEGATE_EVIDENCE_DIR="$evidence" \
-  DELEGATE_API_KEY_FILE="$KEY_FILE" DELEGATE_MODEL_HARD="$DELEGATE_MODEL_HARD" \
-  DELEGATE_CONTEXT="$DELEGATE_CONTEXT" DELEGATE_OUTPUT="$DELEGATE_OUTPUT" \
-  DELEGATE_VISION="$DELEGATE_VISION" DELEGATE_REASONING="$DELEGATE_REASONING" \
-  DELEGATE_STREAM_IDLE_S="$DELEGATE_STREAM_IDLE_S" \
-  DELEGATE_READ_PATHS="$(grant_reads)" DELEGATE_WORKTREE="$WORKTREE" \
-    python3 "$DELEGATE_HOME/lib/render-opencode-config.py" "$cfg" > "$cfg/opencode.json"
+  if ! claude_tier; then       # a Claude task never starts opencode: nothing to render
+    rm -rf "$cfg"; mkdir -p "$cfg"
+    cp -r "$DELEGATE_RULES_DIR/rules" "$DELEGATE_RULES_DIR/plugins" "$cfg/"
+    cp "$DELEGATE_RULES_DIR/delegate-rules.md" "$cfg/"
+    DELEGATE_BASE_URL="$BASE_URL" DELEGATE_MODEL="$MODEL" DELEGATE_EVIDENCE_DIR="$evidence" \
+    DELEGATE_API_KEY_FILE="$KEY_FILE" DELEGATE_MODEL_HARD="$DELEGATE_MODEL_HARD" \
+    DELEGATE_CONTEXT="$DELEGATE_CONTEXT" DELEGATE_OUTPUT="$DELEGATE_OUTPUT" \
+    DELEGATE_VISION="$DELEGATE_VISION" DELEGATE_REASONING="$DELEGATE_REASONING" \
+    DELEGATE_STREAM_IDLE_S="$DELEGATE_STREAM_IDLE_S" \
+    DELEGATE_READ_PATHS="$(grant_reads)" DELEGATE_WORKTREE="$WORKTREE" \
+      python3 "$DELEGATE_HOME/lib/render-opencode-config.py" "$cfg" > "$cfg/opencode.json"
+  fi
   # HOME is per task so opencode's config, session store and plugins are isolated from your
   # own opencode setup; npm keeps your real cache so installs stay fast. Caches ($HOME/.cache,
   # XDG_CACHE_HOME) are one directory shared by every task: a per-task one once grew a 924 MB
@@ -964,7 +1071,17 @@ run_worker_native() {
   local genv=(); mapfile -t genv < <(grants_py env "$(grants_file)")
   mkdir -p "$DELEGATE_CACHE/native"
   if [ ! -L "$home/.cache" ]; then rm -rf "$home/.cache"; ln -s "$DELEGATE_CACHE/native" "$home/.cache"; fi
-  ( cd "$WORKTREE" && env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
+  # The token reaches the CLI through the environment of this subshell only: an `export` is no
+  # command line, and a round that is not the Claude worker's gets none (and drops an inherited one).
+  ( cd "$WORKTREE" || exit 1
+    if [ "${CLAUDE_RUN:-0}" = 1 ]; then
+      CLAUDE_CODE_OAUTH_TOKEN=$(head -c 8192 "$DELEGATE_CLAUDE_TOKEN_FILE" | tr -d '\r\n')
+      export CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 DISABLE_AUTOUPDATER=1 \
+        DELEGATE_CLAUDE_MODEL="$MODEL" DELEGATE_CLAUDE_RULES_SRC="$DELEGATE_RULES_DIR"
+    else
+      unset CLAUDE_CODE_OAUTH_TOKEN
+    fi
+    env HOME="$home" XDG_CONFIG_HOME="$home/.config" \
       XDG_DATA_HOME="$home/.local/share" XDG_STATE_HOME="$home/.local/state" \
       XDG_CACHE_HOME="$home/.cache" npm_config_cache="$HOME/.npm" \
       OPENCODE_DISABLE_MODELS_FETCH=1 OPENCODE_DISABLE_SHARE=1 OPENCODE_DISABLE_AUTOUPDATE=1 \
@@ -1040,6 +1157,7 @@ aborted() { [ -f "$TASK_DIR/.abort" ]; }
 # never blocks or fails the round. Stops on the stop file (with a final status) or when we exit.
 progress_start() { # N RD START
   [ "$DELEGATE_PROGRESS" = 1 ] || return 0
+  claude_tier && return 0         # the board follows opencode's event stream, not Claude Code's
   local url=${DELEGATE_PROGRESS_URL:-${BASE_URL%/}}
   url=${url%/v1}
   rm -f "$2/.progress-stop"
@@ -1070,30 +1188,41 @@ do_round() {
   cp "$prompt_file" "$rd/prompt.md"
   local bytes; bytes=$(wc -c < "$rd/prompt.md")
   [ "$bytes" -lt 120000 ] || die "prompt is $bytes bytes; keep specs under ~120 KB and point at files instead"
-  [ -n "${SESSION:-}" ] && sess_args=(--session "$SESSION")
+  if claude_tier; then
+    claude_preflight "$WORKER"           # token and model id, before anything else runs
+    [ -n "${SESSION:-}" ] && sess_args=(--resume "$SESSION")
+  else
+    [ -n "${SESSION:-}" ] && sess_args=(--session "$SESSION")
+  fi
 
   ensure_grants
   gc_networks                  # finished tasks' networks back to the pool before this one takes one
   ensure_service
-  note "round $n: worker running (model $MODEL, runner $DELEGATE_RUNNER, timeout ${secs}s) ..."
+  note "round $n: worker running (model $MODEL$(claude_tier && echo ", worker $WORKER"), runner $DELEGATE_RUNNER, timeout ${secs}s) ..."
   start=$(date +%s)
   rm -f "$TASK_DIR/.abort"
   grant_lock
   grants_py prompt "$(grants_file)" >> "$rd/prompt.md"
   phase "$rd" worker
   progress_start "$n" "$rd" "$start"
-  RL_STDIN="$rd/prompt.md" run_limited "$secs" "r$n" run_worker "r$n" \
-    opencode run --standalone --format json --title "$ID round $n" -m "delegate/$MODEL" "${sess_args[@]}" \
+  local wcmd
+  if claude_tier; then wcmd=(bash "$(claude_launcher)" "${sess_args[@]}")
+  else wcmd=(opencode run --standalone --format json --title "$ID round $n" -m "delegate/$MODEL" "${sess_args[@]}"); fi
+  RL_STDIN="$rd/prompt.md" run_limited "$secs" "r$n" run_worker "r$n" "${wcmd[@]}" \
     > "$rd/events.jsonl" 2> "$rd/stderr.log" || rc=$?
   end=$(date +%s)
+  claude_redact "$rd"
   reap_leftovers "round $n" "$rd/stderr.log"
 
   if [ -z "${SESSION:-}" ]; then
+    if claude_tier; then SESSION=$(python3 "$DELEGATE_HOME/lib/report.py" session-id "$rd/events.jsonl" || true)
+    else
     SESSION=$(python3 -I -c 'import json,sys
 for l in open(sys.argv[1]):
     try: s=json.loads(l).get("sessionID")
     except Exception: continue
     if s: print(s); break' "$rd/events.jsonl" || true)
+    fi
     [ -n "$SESSION" ] && meta_set SESSION "$SESSION"
   fi
 
@@ -1130,10 +1259,12 @@ for l in open(sys.argv[1]):
     # for the rest of the round — so the phase is the worker again; the retry shows in counts.
     phase "$rd" worker
     rc=0
-    run_limited "$left" "r${n}n" run_worker "r${n}n" \
-      opencode run --standalone --format json -m "delegate/$MODEL" --session "$SESSION" "$msg" \
+    if claude_tier; then wcmd=(bash "$(claude_launcher)" --resume "$SESSION" "$msg")
+    else wcmd=(opencode run --standalone --format json -m "delegate/$MODEL" --session "$SESSION" "$msg"); fi
+    run_limited "$left" "r${n}n" run_worker "r${n}n" "${wcmd[@]}" \
       >> "$rd/events.jsonl" 2>> "$rd/stderr.log" || rc=$?
     end=$(date +%s)
+    claude_redact "$rd"
     reap_leftovers "round $n (nudge)" "$rd/stderr.log"
     [ "$rc" = 124 ] && break
   done
@@ -1237,6 +1368,8 @@ finalize_round() { # N RD VERIFY RC START END
     --added-or-changed "$rd/added_or_changed" \
     --verify-cmd "$verify" --verify-rc "$vrc" --verify-log "$rd/verify.log" --verify-flaky "$flaky" \
     --aborted "$was_aborted" --access "$(grants_py summary "$(grants_file)" 2>/dev/null)" \
+    --worker "${WORKER:-local}$([ "${EFFORT:-normal}" = hard ] && [ "${WORKER:-local}" = local ] && echo -hard)" \
+    --dial "${DELEGATE_BUDGET:-balanced}" \
     --out-md "$rd/report.md" --out-json "$rd/report.json" > "$rd/.report-stdout"
   if [ "${RAW:-0}" = 1 ]; then
     # raw: the worker's own last message, verbatim, is the output; the report stays on disk
@@ -1274,9 +1407,11 @@ cmd_run() {
   local copies=() reads=() github=0 egress=$DELEGATE_EGRESS orbfile="" orbflash=0 here=0 raw=0
   local grants=() allows=()
   local effort=normal          # the row records this, never the CLI (spec t-2 §Effort)
+  local worker=auto
   while [ $# -gt 0 ]; do
     case "$1" in
       --here) here=1; shift ;;
+      --worker) worker=${2:-}; shift 2 ;;
       --raw) raw=1; shift ;;
       --read) reads+=("$2"); shift 2 ;;
       --orb) orbfile=$2; shift 2 ;;
@@ -1302,6 +1437,29 @@ cmd_run() {
     esac
   done
   [ -n "$spec" ] || die "usage: delegate run SPEC.md [--repo DIR] [--name SLUG] [--base REF] [--verify CMD] ..."
+  case "$worker" in auto|local|local-hard|sonnet|opus) ;;
+    *) die "--worker: expected auto, local, local-hard, sonnet or opus, not '$worker'" ;;
+  esac
+  # --hard and --model name the local worker; --here runs it unsandboxed: none of them is an `auto` step
+  if [ "$worker" = auto ] && { [ "$effort" = hard ] || [ "$here" = 1 ] || [ -n "$model" ]; }; then
+    worker=local
+  fi
+  local rs rsrc=0 tier
+  if [ "$worker" = auto ] || [ "$worker" = sonnet ] || [ "$worker" = opus ]; then
+    rs=$(route_start "$worker") || rsrc=$?
+    [ "$rsrc" = 0 ] || die "round not started (see above)"
+    tier=${rs%%$'\t'*}; note "worker $tier (${rs#*$'\t'})"
+    worker=$tier
+  fi
+  case "$worker" in
+    local) ;;
+    local-hard) model=$DELEGATE_MODEL_HARD; effort=hard; worker=local ;;
+    sonnet|opus)
+      [ "$effort" = normal ] || die "--worker $worker: --hard names a local level; a Claude worker has no hard level"
+      [ -z "$model" ] || die "--worker $worker: --model does not apply (the model id is DELEGATE_CLAUDE_${worker^^})"
+      [ "$here" = 0 ] || die "--worker $worker: --here runs unsandboxed in your checkout; a Claude worker holds a token and runs only in the sandbox" ;;
+  esac
+  WORKER=$worker
   [ "$spec" = - ] && { spec=$(mktemp); cat > "$spec"; }
   [ -s "$spec" ] || die "spec file is empty or missing: $spec"
   # how many re-runs a failed harness verify gets when the worker said done (see
@@ -1340,6 +1498,7 @@ cmd_run() {
     DELEGATE_WORKTREES=$(realpath -m -- "$DELEGATE_WORKTREES")
   fi
   need_config
+  claude_tier && claude_preflight "$WORKER"   # before any worktree: a bad token or model id costs nothing
   # old tasks go by themselves: anything idle DELEGATE_PRUNE_DAYS days (0 turns it off)
   [ "${DELEGATE_PRUNE_DAYS:-0}" -gt 0 ] 2>/dev/null && cmd_prune --quiet
   if [ "$github" = 1 ]; then
@@ -1450,9 +1609,13 @@ cmd_run() {
   fi
   fi
 
+  if claude_tier; then
+    set_level normal; BASE_URL=""; MODEL=$(claude_model "$WORKER")   # no model endpoint: Claude's API
+  else
   need_level "$effort"
   BASE_URL=$(pick_base_url) || die "no endpoint in $( [ "$effort" = hard ] && echo DELEGATE_BASE_URLS_HARD || echo DELEGATE_BASE_URLS) answered /models with this key"
   MODEL=${model:-$DELEGATE_MODEL}
+  fi
 
   # The worker needs the file in its worktree; copy it if git doesn't carry it. In place (--here)
   # the worktree IS the checkout that holds it, and a copy onto itself stopped the round.
@@ -1498,6 +1661,7 @@ cmd_run() {
     printf 'GRANTS=%q\nALLOW=%q\n' "$GRANTS" "$ALLOW"
     if untrusted; then printf 'UNTRUSTED=1\n'; fi   # sticky: every later command treats this task so
     printf 'EFFORT=%q\n' "$effort"
+    printf 'WORKER=%q\n' "$WORKER"
     printf 'IMAGE=%q\nIMAGE_REPO=%q\n' "$DELEGATE_IMAGE" "${IMAGE_REPO:-}"
     # the chain this step belongs to, when `delegate chain` started it (it exports DELEGATE_CHAIN):
     # `delegate top` groups the step under its chain and names the plan that resumes it.
@@ -1583,9 +1747,11 @@ cmd_continue() {
   [ -n "$id" ] || die "usage: delegate continue ID (FEEDBACK.md | - | -m \"text\"...) [--verify CMD] [--model M | --hard] [--timeout S]"
   shift
   local fb="" msgs=() verify_set=0 verify="" secs=$DELEGATE_TIMEOUT model="" raw_flag="" effort=normal vretries=""
+  local newworker="" fresh=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --raw) raw_flag=1; shift ;;
+      --worker) newworker=${2:-}; shift 2 ;;
       --grant|--allow|--orb|--orb-flash|--egress) die "continue: $1 can't change a task's access; a task keeps the grants it was run with (start a new task for different access)" ;;
       -m|--message) msgs+=("$2"); shift 2 ;;
       --verify) verify=$2; verify_set=1; shift 2 ;;
@@ -1605,6 +1771,27 @@ cmd_continue() {
   check_image_fresh
   if untrusted; then untrusted_task_check; fi
   [ -d "$WORKTREE" ] || die "worktree $WORKTREE is gone"
+  if [ -n "$newworker" ]; then
+    # A tier change for this round (the chain's escalation: local -> local-hard -> sonnet, sonnet
+    # -> opus). Between the local worker and a Claude worker the session cannot carry over (an
+    # opencode session id means nothing to Claude Code): the round starts a fresh one and is given
+    # the specification again. Between sonnet and opus the Claude session is kept.
+    case "$newworker" in local|local-hard|sonnet|opus) ;;
+      *) die "continue: --worker: expected local, local-hard, sonnet or opus, not '$newworker'" ;; esac
+    [ "$effort" = normal ] && [ -z "$model" ] || die "continue: --worker names the tier; do not combine it with --hard or --model"
+    [ "${HERE:-0}" = 0 ] || [ "$newworker" = local ] || [ "$newworker" = local-hard ] || die "continue: --worker $newworker: this task runs in place; a Claude worker runs only in the sandbox"
+    local oldkind=local newkind=local rs
+    claude_tier && oldkind=claude
+    case "$newworker" in
+      sonnet|opus) rs=$(route_start "$newworker") || die "round not started (see above)"
+        note "worker $newworker (${rs#*$'\t'})"; newkind=claude; WORKER=$newworker ;;
+      local-hard) model=$DELEGATE_MODEL_HARD; effort=hard; WORKER=local ;;
+      local) model=$DELEGATE_MODEL; WORKER=local
+        if [ "${EFFORT:-normal}" = hard ]; then meta_set EFFORT normal; EFFORT=normal; fi ;;
+    esac
+    meta_set WORKER "$WORKER"
+    if [ "$newkind" != "$oldkind" ]; then SESSION=""; meta_set SESSION ""; fresh=1; fi
+  fi
   if [ "$verify_set" = 1 ]; then
     # a new --verify is the task's verify from now on: later rounds, `delegate verify` and a
     # chain's retries all run it (before, it held for this one round only)
@@ -1628,8 +1815,16 @@ cmd_continue() {
   # `--hard` on continue upgrades the recorded effort; without it the record stands (t-2 §Effort).
   if [ "$effort" = hard ] && [ "${EFFORT:-normal}" != hard ]; then meta_set EFFORT hard; EFFORT=hard; fi
   local n; n=$(( $(last_round) + 1 ))
+  if claude_tier; then
+    [ "$effort" != hard ] || die "continue: --hard does not apply to a Claude worker ($WORKER)"
+    [ -z "$model" ] || die "continue: --model does not apply to a Claude worker ($WORKER); the model id is DELEGATE_CLAUDE_${WORKER^^}"
+    claude_preflight "$WORKER"
+    set_level normal; BASE_URL=""; MODEL=$(claude_model "$WORKER")
+  else
   need_level "${EFFORT:-normal}"
   BASE_URL=$(pick_base_url) || die "no endpoint answered"
+  fi
+  [ -z "$newworker" ] || meta_set MODEL "$MODEL"
   lock_task
   [ -n "$raw_flag" ] && RAW=1
   local p; p=$(mktemp)
@@ -1652,7 +1847,14 @@ cmd_continue() {
     echo "</feedback>"
   } > "$p"
   fi
-  [ -n "$SESSION" ] || warn "no session id recorded for $ID; this round starts a fresh session"
+  if [ "$fresh" = 1 ] && [ "${RAW:-0}" != 1 ]; then
+    # a fresh session has seen nothing: the specification first, then what the review said
+    { echo "You are taking over delegated task \`$ID\` from another worker. Its work so far is committed on this worktree's branch \`$BRANCH\` (git log, git diff $BASE_REF...HEAD); the specification is below, and the orchestrator's feedback on that work follows it."
+      echo
+      echo "<specification>"; cat "$TASK_DIR/spec.md"; echo "</specification>"
+      echo; cat "$p"; } > "$p.fresh" && mv "$p.fresh" "$p"
+  fi
+  [ -n "$SESSION" ] || [ "$fresh" = 1 ] || warn "no session id recorded for $ID; this round starts a fresh session"
   do_round "$n" "$p" "$verify" "$secs"
   rm -f "$p"
 }
@@ -1723,6 +1925,7 @@ cmd_finish() {
   fi
   BASE_URL=${LVL_URLS%% *}; MODEL=${MODEL:-$DELEGATE_MODEL}
   lock_task
+  claude_redact "$rd"            # the harness died before it could scrub this round's output
   reap_leftovers "round $n (finish)" "$rd/stderr.log"
   echo "harness: the round's harness died before reporting; finished by 'delegate finish'" >> "$rd/stderr.log"
   local start end
@@ -2464,6 +2667,18 @@ cmd_doctor() {
   echo "runner:   $DELEGATE_RUNNER   model: $DELEGATE_MODEL   hard: $DELEGATE_MODEL_HARD   context: $DELEGATE_CONTEXT   edit cap: $DELEGATE_CHUNK_CAP"
   echo "state:    $DELEGATE_STATE"
   echo "worktrees:$DELEGATE_WORKTREES"
+  local bd
+  if bd=$(budget_dial 2>&1); then
+    echo "budget:   $bd   (the usage dial; delegate budget frugal | balanced | fast)${DELEGATE_CLAUDE_WEEKLY_USD:+   weekly cap: \$$DELEGATE_CLAUDE_WEEKLY_USD}"
+  else echo "budget:   PROBLEM: ${bd#delegate: }"; ok=0; fi
+  if [ -n "$DELEGATE_CLAUDE_TOKEN_FILE$DELEGATE_CLAUDE_SONNET$DELEGATE_CLAUDE_OPUS" ]; then
+    # the Claude workers: the token file's state and age (never its contents), the model ids
+    local tk
+    if tk=$(claude_token_py check "$DELEGATE_CLAUDE_TOKEN_FILE" 2>&1); then
+      echo "claude:   token file ok, $(claude_token_py age "$DELEGATE_CLAUDE_TOKEN_FILE"); sonnet ${DELEGATE_CLAUDE_SONNET:-UNSET}, opus ${DELEGATE_CLAUDE_OPUS:-UNSET}"
+    else echo "claude:   PROBLEM: ${tk#delegate: }"; ok=0; fi
+    [ -n "$DELEGATE_CLAUDE_SONNET$DELEGATE_CLAUDE_OPUS" ] || { echo "claude:   PROBLEM: no model id set (DELEGATE_CLAUDE_SONNET / DELEGATE_CLAUDE_OPUS)"; ok=0; }
+  fi
   need_config
   if [ "$DELEGATE_RUNNER" = docker ]; then
     if docker image inspect "$DELEGATE_IMAGE" >/dev/null 2>&1; then
@@ -2580,7 +2795,7 @@ ledger_meta_fields() { # DIR -> NUL-separated field=value rows, from that task's
     emit task_id "${ID:-}"; emit run_id "${ID:-}"; emit slug "${SLUG:-}"; emit step "${SLUG:-}"
     emit repo "${REPO:-}";  emit chain "${CHAIN:-}"; emit base_ref "${BASE_REF:-}"
     emit base_sha "${BASE_SHA:-}"; emit verify "${VERIFY:-}"; emit runner "${RUNNER:-}"
-    emit model "${MODEL:-}"; emit effort "${EFFORT:-}"
+    emit model "${MODEL:-}"; emit effort "${EFFORT:-}"; emit worker "${WORKER:-}"
     emit orchestrator "${ORCH:-}"; emit orchestrator_session "${ORCH_SESSION:-}"
     gc=${GIT_COMMON:-}; gc=${gc%/}; [ "${gc##*/}" = .git ] && gc=${gc%/.git}; emit project "$gc" )
 }
@@ -3028,6 +3243,81 @@ cmd_ledger() { # append | show | review | import — the ledger's write side, an
 # `review` rows only — timeline lines are dropped at the line level before they are parsed —
 # and every figure comes off those rows, never from chain state (`chain --clean` removes that)
 # nor from a task dir (prune does). Counts only: stats knows no prices and prints no dollars.
+USAGE_USAGE="usage: delegate usage [--week | --since YYYY-MM-DD] [--json]
+  what the Claude workers (--worker sonnet | opus) spent, from the ledger: by day, task and slice (chain)"
+cmd_usage() {
+  local since="" mode="text"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --week) since=$(date -u -d "6 days ago" +%Y-%m-%d); shift ;;       # today and the six days before
+      --since) [ $# -ge 2 ] || die "$USAGE_USAGE ($1 needs a value)"; since=$2; shift 2 ;;
+      --json) mode=json; shift ;;
+      -h|--help) echo "$USAGE_USAGE"; return 0 ;;
+      *) die "$USAGE_USAGE" ;;
+    esac
+  done
+  case "$since" in
+    ""|????-??-??) ;;
+    *) die "delegate usage: --since takes a date as YYYY-MM-DD, not $since" ;;
+  esac
+  [ -z "$since" ] || date -u -d "$since" +%Y-%m-%d >/dev/null 2>&1 || die "delegate usage: --since takes a date as YYYY-MM-DD, not $since"
+  local path="" off=0
+  case "${DELEGATE_LEDGER,,}" in
+    off|none|false) off=1 ;;
+    *) path=$(ledger_resolve 2>/dev/null) || path="" ;;
+  esac
+  DELEGATE_LIB_DIR=$DELEGATE_HOME/lib USAGE_MODE=$mode USAGE_OFF=$off python3 -I - "$path" "$since" <<'PY' || warn "usage: the ledger reader failed"
+import json, os, sys
+sys.path.insert(0, os.environ["DELEGATE_LIB_DIR"])
+import ledger
+
+path, since = sys.argv[1:3]
+d = ledger.claude_usage(path, since=since)
+if os.environ.get("USAGE_MODE") == "json":
+    print(json.dumps(d))
+    raise SystemExit(0)
+if os.environ.get("USAGE_OFF") == "1":
+    print("delegate: the ledger is off (DELEGATE_LEDGER); there is no spend to show", file=sys.stderr)
+if d["skipped"]:
+    print(f"delegate: warn: usage: skipped {d['skipped']} ledger line(s) (malformed or unknown kind)", file=sys.stderr)
+
+
+def money(x):
+    return f"${x:,.2f}"
+
+
+def line(label, g):
+    return (f"{label:<34} {money(g['usd']):>10}  {g['rounds']:>3} round(s)  "
+            f"in {g['tokens_in']} / out {g['tokens_out']} / cache {g['tokens_cache']}")
+
+
+def table(title, group):
+    print(title)
+    rows = sorted(group.items(), key=lambda kv: (-kv[1]["usd"], kv[0]))
+    for k, g in rows:
+        print("  " + line(k, g))
+    if not rows:
+        print("  (none)")
+
+
+scope = f"since {since}" if since else "all time"
+print(f"delegate usage: Claude workers, {scope}")
+print(f"total {money(d['total_usd'])} over {d['rounds']} round(s)")
+print()
+print("by day")
+for k in sorted(d["days"], reverse=True):
+    print(line(k, d["days"][k]))
+if not d["days"]:
+    print("  (none)")
+if d["undated_usd"]:
+    print(f"undated rows (no date to place them on)  {money(d['undated_usd'])}")
+print()
+table("by task", d["tasks"])
+print()
+table("by slice (chain)", d["slices"])
+PY
+}
+
 STATS_USAGE="usage: delegate stats [--chain NAME] [--repo R] [--since YYYY-MM-DD] [--json]
        R is a project path: rows match it exactly, or when their repo axis is the same
        directory under another spelling (a symlink, a trailing slash)"
@@ -3182,6 +3472,7 @@ delegate — hand implementation work to a self-hosted coding model, then review
                        [--copy PATH]... [--read PATH]... [--github] [--service postgres] [--grant NAME]... [--allow GUARD]...
                        [--orb .orb-target [--orb-flash]]
                        [--egress filtered|open] [--model M | --hard] [--timeout S]
+                       [--worker auto|local|local-hard|sonnet|opus]
       New worktree + branch delegate/SLUG from REF (default: current branch), the worktree filed
       under its project at <DELEGATE_WORKTREES>/<project>/<slug>; run the worker on the spec,
       commit its work, run CMD, print the report. ('-' reads the spec from stdin.)
@@ -3193,7 +3484,7 @@ delegate — hand implementation work to a self-hosted coding model, then review
       --raw: the spec text IS the prompt, verbatim (no task header, no spec wrapper), and the
       output is the worker's last message, verbatim, instead of the report (which stays on
       disk). `continue ID --raw -` (or -m) sends a follow-up verbatim the same way.
-  delegate continue ID (FEEDBACK.md | - | -m "text" [-m "text"]...) [--verify CMD] [--verify-retries N] [--model M | --hard]
+  delegate continue ID (FEEDBACK.md | - | -m "text" [-m "text"]...) [--verify CMD] [--verify-retries N] [--model M | --hard | --worker TIER]
       Send review feedback into the same worker session; one more round, one more commit.
       Each -m becomes one numbered item.
   delegate stop ID                 abort the running round; its work so far is committed + reported
@@ -3255,6 +3546,8 @@ delegate — hand implementation work to a self-hosted coding model, then review
                                    "imported N, skipped M, tasks K"; an unreadable task costs a warn
                                    line and a skipped count, never the exit code
   delegate stats [--chain NAME] [--repo R] [--since YYYY-MM-DD] [--json]
+  delegate usage [--week | --since YYYY-MM-DD] [--json]   what the Claude workers (sonnet, opus) spent
+  delegate budget [frugal | balanced | fast]   the usage dial: which worker an auto step starts on
                                    per-project totals from the ledger's rows (R6), read-only: rounds,
                                    the accepted-or-fixed rate (from review rows where a group has
                                    them, from round statuses where it does not — labelled either
@@ -3328,6 +3621,8 @@ main() {
     # directly; --repo and --json belong to flakes.py, which knows how to group and clip
     flakes) flakes_py list --file "$DELEGATE_STATE/flakes.jsonl" "$@" ;;
     stats) cmd_stats "$@" ;;
+    usage) cmd_usage "$@" ;;
+    budget) cmd_budget "$@" ;;
     build) cmd_build "$@" ;;
     update) cmd_update "$@" ;;
     doctor) cmd_doctor "$@" ;;

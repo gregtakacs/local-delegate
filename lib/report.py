@@ -34,21 +34,218 @@ def shown_verify(cmd):
     return "[scope gate] " + rest if sep and head.startswith("# delegate chain:") else cmd
 
 
+MAX_LINE = 16 * 1024 * 1024    # a stream line longer than this is never parsed or held
+
+
 def read_events(path):
+    """The round's events, in order. A line that is not a JSON object, is too long, or will not
+    parse is an `_unparsed` event, never an exception: a worker controls what it prints. A Claude
+    Code stream-json round is normalised (normalize_claude) into the same event shapes opencode
+    writes, so every reader below -- final_text, summarize, steps_ctxs, flagged -- serves both."""
     events = []
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                line = line.strip()
+        with open(path, "rb") as f:
+            while True:
+                raw = f.readline(MAX_LINE + 1)
+                if not raw:
+                    break
+                if len(raw) > MAX_LINE and not raw.endswith(b"\n"):
+                    n = len(raw)
+                    while True:                      # drain the rest of the line without holding it
+                        chunk = f.readline(MAX_LINE)
+                        n += len(chunk)
+                        if not chunk or chunk.endswith(b"\n"):
+                            break
+                    events.append({"type": "_unparsed",
+                                   "raw": f"(line of {n} bytes: too long, over the "
+                                          f"{MAX_LINE // 1048576} MiB limit; not read)"})
+                    continue
+                line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
                 try:
-                    events.append(json.loads(line))
-                except json.JSONDecodeError:
-                    events.append({"type": "_unparsed", "raw": line[:500]})
-    except FileNotFoundError:
+                    ev = json.loads(line)
+                except (ValueError, RecursionError):
+                    ev = None
+                events.append(ev if isinstance(ev, dict) else {"type": "_unparsed", "raw": line[:500]})
+    except OSError:
         pass
-    return events
+    return normalize_claude(events) if is_claude(events) else events
+
+
+# ---- Claude Code's `--output-format stream-json` ------------------------------------------------
+# One JSON object per line. The shapes read here (Claude Code's documented stream):
+#   {"type":"system","subtype":"init","session_id":...}
+#   {"type":"assistant","message":{"id","content":[{"type":"text","text"} |
+#        {"type":"tool_use","id","name","input"}],"stop_reason","usage":{input_tokens,output_tokens,
+#        cache_read_input_tokens,cache_creation_input_tokens}},"parent_tool_use_id"}
+#   {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id","content","is_error"}]}}
+#   {"type":"result","subtype":"success"|"error_*","is_error","result","total_cost_usd","usage":{...}}
+# Everything is untrusted: a worker (or a program it ran) writes these lines. Only the closing
+# text a worker WROTE after its last tool call is its closing message; a tool result is tool
+# output, whatever it says (a `STATUS: done` in one is not the worker's). Numbers are clamped,
+# unknown types and blocks are ignored.
+CLAUDE_TYPES = ("system", "assistant", "user", "result")
+TOKEN_CAP = 10 ** 12
+COST_CAP = 10 ** 6
+_NAME_OK = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+
+
+def is_claude(events):
+    return any(isinstance(e, dict) and e.get("type") in CLAUDE_TYPES for e in events)
+
+
+def _num(x):
+    """A token count the worker reported: a plain non-negative number under a sane cap, else 0."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return 0
+    if x != x or x < 0 or x > TOKEN_CAP:
+        return 0
+    return int(x)
+
+
+def _usd(x):
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return 0.0
+    if x != x or x < 0 or x > COST_CAP:
+        return 0.0
+    return float(x)
+
+
+def _result_text(c):
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(b["text"] for b in c if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return ""
+
+
+_FINISH = {"tool_use": "tool-calls", "end_turn": "end-turn", "max_tokens": "length"}
+
+
+def normalize_claude(events):
+    """Claude stream events -> opencode-shaped events (text, tool_use, step_finish, error), plus
+    one leading `_claude_meta` event carrying the run's usage and whether the stream ended."""
+    results = {}                  # tool_use id -> (is_error, text), from the user messages
+    for e in events:
+        if not isinstance(e, dict) or e.get("type") != "user":
+            continue
+        msg = e.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        for b in content if isinstance(content, list) else []:
+            if isinstance(b, dict) and b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str):
+                results[b["tool_use_id"]] = (b.get("is_error") is True, _result_text(b.get("content")))
+
+    out = []
+    cur = None
+    last_claude = None
+    res_in = res_out = res_cache = n_results = 0
+    cost = 0.0
+    failed = False
+
+    def flush():
+        nonlocal cur
+        if cur is None:
+            return
+        u = cur["usage"]
+        out.append({"type": "step_finish", "part": {
+            "type": "step-finish", "reason": _FINISH.get(cur["stop"], cur["stop"] or "unknown"),
+            "tokens": {"input": u.get("input_tokens", 0), "output": u.get("output_tokens", 0),
+                       "reasoning": 0, "cache": {"read": u.get("cache_read_input_tokens", 0),
+                                                 "write": u.get("cache_creation_input_tokens", 0)}}}})
+        cur = None
+
+    for e in events:
+        t = e.get("type") if isinstance(e, dict) else None
+        if t == "_unparsed":
+            flush()
+            out.append(e)
+            continue
+        if t not in CLAUDE_TYPES:
+            continue                                   # an unknown event type: ignored
+        last_claude = t
+        if t == "assistant":
+            if e.get("parent_tool_use_id") is not None:
+                continue                               # a subagent's traffic is not the worker's
+            msg = e.get("message")
+            if not isinstance(msg, dict):
+                continue
+            mid = msg.get("id") if isinstance(msg.get("id"), str) else None
+            if cur is not None and (mid is None or mid != cur["id"]):
+                flush()                                # a new message: the previous one's step ends
+            if cur is None:
+                cur = {"id": mid, "usage": {}, "stop": None}
+                out.append({"type": "step_start", "part": {"type": "step-start"}})
+            u = msg.get("usage")
+            if isinstance(u, dict):
+                for k in ("input_tokens", "output_tokens", "cache_read_input_tokens",
+                          "cache_creation_input_tokens"):
+                    cur["usage"][k] = _num(u.get(k))   # a streamed message repeats its usage: last wins
+            if isinstance(msg.get("stop_reason"), str):
+                cur["stop"] = msg["stop_reason"]
+            content = msg.get("content")
+            for b in content if isinstance(content, list) else []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text" and isinstance(b.get("text"), str):
+                    out.append({"type": "text", "part": {"type": "text", "text": b["text"]}})
+                elif b.get("type") == "tool_use" and isinstance(b.get("id"), str) \
+                        and isinstance(b.get("name"), str):
+                    name = b["name"] if _NAME_OK.fullmatch(b["name"]) else "?"
+                    is_err, rtext = results.get(b["id"], (False, ""))
+                    state = {"status": "error" if is_err else ("completed" if b["id"] in results else "pending"),
+                             "input": b.get("input") if isinstance(b.get("input"), dict) else {}}
+                    if is_err:
+                        state["error"] = rtext
+                    out.append({"type": "tool_use", "part": {"type": "tool", "tool": name.lower(),
+                                                              "callID": b["id"], "id": b["id"], "state": state}})
+        elif t == "result":
+            flush()
+            n_results += 1
+            u = e.get("usage") if isinstance(e.get("usage"), dict) else {}
+            res_in += _num(u.get("input_tokens"))
+            res_out += _num(u.get("output_tokens"))
+            res_cache += _num(u.get("cache_read_input_tokens")) + _num(u.get("cache_creation_input_tokens"))
+            cost += _usd(e.get("total_cost_usd"))
+            sub = e.get("subtype") if isinstance(e.get("subtype"), str) and _NAME_OK.fullmatch(e["subtype"]) else "unknown"
+            failed = e.get("is_error") is True
+            if failed or sub.startswith("error"):
+                msg = e.get("result") if isinstance(e.get("result"), str) else ""
+                out.append({"type": "error", "error": {"name": sub, "data": {"message": msg[:300] or sub}}})
+        else:                                          # system, user: a step boundary
+            flush()
+    flush()
+    truncated = last_claude != "result"
+    if truncated:
+        out.append({"type": "error", "error": {"name": "stream-truncated", "data": {
+            "message": "the Claude Code stream ended without a result event (the run was cut off)"}}})
+    meta = {"type": "_claude_meta", "truncated": truncated, "failed": failed, "results": n_results,
+            "tokens_in": res_in, "tokens_out": res_out, "tokens_cache": res_cache,
+            "cost_usd": round(cost, 6)}
+    return [meta] + out
+
+
+SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+
+def claude_session_id(path):
+    """The session id a Claude Code stream-json run announces in its system/init event (what
+    `--resume` takes). Only a plain id is returned: it is passed on a command line later, so
+    anything else in that field (a space, a quote, a path, a flag) is no session."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and e.get("type") == "system" and e.get("subtype") == "init":
+                    sid = e.get("session_id")
+                    if isinstance(sid, str) and SESSION_ID.fullmatch(sid):
+                        return sid
+    except OSError:
+        pass
+    return ""
 
 
 def final_text(events):
@@ -89,6 +286,8 @@ def nudge_kind(events, exit_code):
         return "malformed"
     last = next((e for e in reversed(events) if e.get("type") not in ("step_start", "_unparsed")), None)
     if last and last.get("type") == "error":
+        if (last.get("error") or {}).get("name") == "error_max_turns":
+            return "none"  # Claude Code's own turn budget ran out: the closing block stands as written
         data = (last.get("error") or {}).get("data") or {}
         code = data.get("statusCode")
         if data.get("isRetryable") is False and code and 400 <= int(code) < 500:
@@ -109,6 +308,8 @@ def summarize(events):
     todos = None
     finish_reasons = Counter()
     last_finish = None
+    step_in = step_out = step_cache = 0
+    meta = None
     for e in events:
         t = e.get("type")
         p = e.get("part") or {}
@@ -128,6 +329,9 @@ def summarize(events):
             reasoning_tokens += int(tk.get("reasoning") or 0)
             cache = tk.get("cache") or {}
             last_ctx = int(tk.get("input") or 0) + int(cache.get("read") or 0)
+            step_in += int(tk.get("input") or 0)
+            step_out += int(tk.get("output") or 0)
+            step_cache += int(cache.get("read") or 0) + int(cache.get("write") or 0)
             finish_reasons[p.get("reason", "?")] += 1
             last_finish = p.get("reason")
         elif t == "error":
@@ -136,7 +340,9 @@ def summarize(events):
             errors.append(f"{err.get('name', 'error')}: {str(data.get('message', err))[:300]}")
         elif t == "_unparsed":
             errors.append("unparsed event line: " + e["raw"][:200])
-    return {
+        elif t == "_claude_meta":
+            meta = e
+    summary = {
         "tools": dict(tools.most_common()),
         "tool_calls": sum(tools.values()),
         "tool_errors": tool_errors,
@@ -149,6 +355,19 @@ def summarize(events):
         "last_finish": last_finish,
         "todos": todos,
     }
+    if meta:
+        # A Claude round: its spend is what the CLI's result events reported; with no result
+        # (a cut-off stream) the per-step usage is all there is, and the cost is unknown (0).
+        done = meta["results"] > 0
+        summary.update({
+            "tokens_in": meta["tokens_in"] if done else step_in,
+            "tokens_out": meta["tokens_out"] if done else step_out,
+            "tokens_cache": meta["tokens_cache"] if done else step_cache,
+            "cost_usd": meta["cost_usd"],
+            "stream_truncated": meta["truncated"],
+            "stream_failed": meta["failed"],
+        })
+    return summary
 
 
 # The closing block every worker ends with (opencode/delegate-rules.md §13) is what a later
@@ -294,6 +513,8 @@ def cmd_report(a):
         status = "aborted"
     elif exit_code == 124:
         status = "timeout"
+    elif s.get("stream_truncated") or s.get("stream_failed"):
+        status = "worker-error"      # a Claude stream that was cut off, or whose last run failed
     elif not events or (exit_code != 0 and not text):
         status = "worker-error"
     elif s["errors"] and not text:
@@ -339,9 +560,14 @@ def cmd_report(a):
     L.append("")
     L.append(f"STATUS (harness): **{status}**   worker said: {worker_status or '—'}   "
              f"exit: {exit_code}   time: {mins}m{secs:02d}s   model: {a.model}")
+    if a.worker or a.dial:
+        L.append(f"worker: {a.worker or 'local'}   dial: {a.dial or 'balanced'}")
     L.append(f"steps: {s['steps']}   tool calls: {s['tool_calls']} "
              f"({', '.join(f'{k} {v}' for k, v in list(s['tools'].items())[:8]) or 'none'})   "
              f"output tokens: {s['output_tokens']}   final context: {s['final_context_tokens']}")
+    if "tokens_in" in s:
+        L.append(f"usage: tokens in {s['tokens_in']}   out {s['tokens_out']}   cache {s['tokens_cache']}   "
+                 f"cost ${s['cost_usd']:.4f}")
     L.append(f"branch: {a.branch}   worktree: {a.worktree}   base: {a.base}@{a.base_sha[:12]}   "
              f"head: {a.commit[:12]}")
     if a.access:
@@ -462,6 +688,9 @@ def flagged(events_path, report_json=""):
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "flagged":
         sys.exit(0 if flagged(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "") else 1)
+    if len(sys.argv) >= 3 and sys.argv[1] == "session-id":
+        print(claude_session_id(sys.argv[2]))
+        return
     if len(sys.argv) >= 3 and sys.argv[1] == "final-text":
         print(final_text(read_events(sys.argv[2])))
         return
@@ -475,7 +704,8 @@ def main():
     ap.add_argument("cmd", choices=["report"])
     for k in ("id", "round", "events", "stderr", "exit", "duration", "model", "worktree",
               "branch", "base", "base-sha", "commit", "diffstat", "evidence", "verify-cmd",
-              "verify-rc", "verify-log", "verify-flaky", "added-or-changed", "out-md", "out-json", "aborted", "access"):
+              "verify-rc", "verify-log", "verify-flaky", "added-or-changed", "out-md", "out-json", "aborted", "access",
+              "worker", "dial"):
         ap.add_argument("--" + k, default="")
     cmd_report(ap.parse_args())
 

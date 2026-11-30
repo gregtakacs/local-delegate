@@ -20,6 +20,12 @@ FROM node:24-trixie-slim
 ARG OPENCODE_VERSION=2.3.0
 ARG OPENCODE_SHA256=fc0f81522aceeabac47693d88389efa2bc517ce74c2c38fd6967819fcc6e4d3b
 
+# Claude Code, for the sonnet/opus workers (docs/specs/claude-worker-design.md). Pinned to an exact
+# version AND to the registry's integrity hash for it; the build refuses a mismatch and then asks
+# the binary its version. Never self-updating in here (DISABLE_AUTOUPDATER below).
+ARG CLAUDE_CODE_VERSION=2.1.326
+ARG CLAUDE_CODE_INTEGRITY=sha512-F7OqxXKogQYUs+RN1903IWlXGuxn8iwAykx+umRbDKvoBeK0Xm6cdgQx9auu5dtsB+DczN58/EFrlaU8pLfgJg==
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl git unzip zip xz-utils jq less procps \
       python3 python3-venv python3-pip \
@@ -42,6 +48,13 @@ RUN set -eu; \
     install -m 0755 /tmp/opencode-dl/opencode /usr/local/bin/opencode; \
     rm -rf /tmp/opencode-dl /tmp/opencode.tgz
 RUN opencode --version | grep -qx "opencode v${OPENCODE_VERSION}"
+
+RUN set -eu; \
+    got=$(npm view "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" dist.integrity); \
+    [ "$got" = "${CLAUDE_CODE_INTEGRITY}" ] || { echo "claude-code ${CLAUDE_CODE_VERSION}: registry integrity differs from the pin" >&2; exit 1; }; \
+    npm install -g --no-audit --no-fund "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"; \
+    claude --version | grep -q "^${CLAUDE_CODE_VERSION} "
+
 # Never self-update inside a worker: this flag plus the rendered config's "autoupdate": false.
 ENV OPENCODE_DISABLE_AUTOUPDATE=1
 
@@ -58,6 +71,7 @@ COPY --chmod=755 worker/entrypoint.sh /usr/local/bin/delegate-entrypoint
 COPY --chmod=644 worker/profile-path.sh /etc/profile.d/zz-delegate-path.sh
 COPY opencode/ /opt/delegate/opencode/
 COPY lib/render-opencode-config.py /opt/delegate/lib/render-opencode-config.py
+COPY --chmod=755 lib/delegate-claude.sh /opt/delegate/lib/delegate-claude.sh
 
 # Fail the build, not the first task, if chromium cannot launch unprivileged in here.
 RUN delegate-shot --probe
@@ -67,7 +81,9 @@ ENV HOME=/home/worker \
     NEXT_TELEMETRY_DISABLED=1 \
     OPENCODE_DISABLE_AUTOUPDATE=1 \
     OPENCODE_DISABLE_MODELS_FETCH=1 \
-    OPENCODE_DISABLE_SHARE=1
+    OPENCODE_DISABLE_SHARE=1 \
+    DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 WORKDIR /home/worker
 ENTRYPOINT ["/usr/local/bin/delegate-entrypoint"]
 CMD ["bash"]

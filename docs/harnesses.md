@@ -107,6 +107,16 @@ The parts that matter for any orchestrator:
    squash, one live check with real binaries, and a test that fails without each fix.
 6. **Land it on a local branch.** Push, merge or deploy only when the person asks.
 
+### Who works a step: the owner's dial, not yours
+
+A step can be worked by the self-hosted worker or by Claude Code (`sonnet`, `opus`) in the same sandbox.
+Whatever harness you are, write `"worker": "auto"` on ordinary steps and let the owner's dial
+(`delegate budget frugal | balanced | fast`) decide; name a tier only for a standing order
+(security boundaries, money, firmware, release signing) and say why in `"why"`. Never choose from
+your own guess about his Claude budget. `delegate chain PLAN --check` prints each step's tier and
+refuses `local` on a step whose `why` names a security order; `delegate usage --week` shows what
+the Claude workers spent. See [reference.md](reference.md#claude-workers---worker-sonnet--opus-the-dial-and-the-cap).
+
 ## 4. Grants and safety don't depend on the orchestrator
 
 Grants are read only from the user's own folder, never from a repo

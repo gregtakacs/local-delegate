@@ -100,6 +100,7 @@ and runs the chain itself.
 - Spec paths resolve: the chain looks in the repo first, then next to the plan file, so a plan
   for another repo uses bare file names.
 - Nothing in the plan contradicts the design's rulings.
+- Every step's `"worker"` is `auto` or carries a `"why"` (see the worker bullet below).
 - Run `delegate chain PLAN --check`: it refuses a step whose scope misses a file its spec owns,
   or whose verify does not run the plan's `"gate"` — or its `"step_gate"`, when the plan names one
   and the step is neither `"hard"` nor the last (see below) — and it prints every step's verify
@@ -130,6 +131,26 @@ and runs the chain itself.
   When in doubt about a boundary, mark it hard; when in doubt about difficulty, don't.
   `delegate chain PLAN --check` warns when a plan of 2+ steps marks every one of them hard: that
   is a design that stopped reading its own steps.
+- **Every step's worker is `auto` or has a `why`.** A step is worked by one of four tiers: `local`
+  (the normal worker model), `local-hard`, `sonnet` or `opus` (Claude Code, in the same sandbox).
+  Write `"worker": "auto"` (or leave it out) on every ordinary step: the **owner's dial** decides
+  (`delegate budget frugal | balanced | fast`: frugal and balanced start local, fast starts on
+  sonnet; a failing step climbs one rung and then the chain stops). You never pick a tier from your
+  own guess about his Claude budget; the dial is his, and when he tells you where he stands ("I'm
+  at 60% with two days left", "I have room, go fast this week") you run `delegate budget` for him
+  and say so. Name a tier only where a **standing order** or a stated judgment requires it, and
+  write the reason: `"worker": "opus", "why": "auth: token handling"`. The standing orders no dial
+  moves: **security boundaries** (auth, tokens, sandboxing, untrusted input, crypto, permissions,
+  files other programs write), **money, firmware boundaries and release signing** are designed by a
+  Claude lead, their steps are `"hard": true`, and they run on `opus` (or `sonnet` by the lead's
+  judgment), never `local`: `delegate chain PLAN --check` refuses `local`, `local-hard` and `auto`
+  on a step whose `why` names one. **Visual and audio design** (looks, art, icons, layout, colour,
+  type, motion, sound) stays with Claude in the orchestrating session; the plumbing around it may go
+  to any worker. The chain prints each step's tier and the reason (standing order, dial,
+  escalation) and the dial in every summary; `delegate usage --week` shows what the Claude workers
+  spent. With `DELEGATE_CLAUDE_WEEKLY_USD` set, a reached cap sends `auto` steps local and stops an
+  explicit `sonnet`/`opus` step with status `budget` (exit 3): that stop is the owner's decision,
+  not yours to route around.
 - **Every step runs on the normal model.** A step that spends its retries gets one last round on
   the high-effort model in the same session before the chain stops (`"escalate": false` turns it
   off). `"xhigh": true` on a step (or the plan) starts it on the high-effort model; use it only

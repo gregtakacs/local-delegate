@@ -113,6 +113,77 @@ tool call, both streaming and non-streaming**. It fails if the call comes back a
 trusting any agent on the endpoint. When the hard level has its own endpoints or key, doctor picks
 and probes it too, with its own key and `DELEGATE_MODEL_HARD`, on an `endpoint (hard):` line.
 
+### Claude workers: `--worker sonnet | opus`, the dial and the cap
+
+A step can be worked by Claude Code instead of the self-hosted worker model: same worktree, read-only `.git`,
+filtered egress, grants, harness rules, verify, rounds, `continue` and chains. Four **tiers**:
+`local` (opencode on the normal model), `local-hard` (today's `--hard`), `sonnet`, `opus`.
+`delegate run --worker TIER` and the chain plan's `"worker"` name one; `auto` (the default) lets
+the dial decide. The CLI runs headless (`claude -p --output-format stream-json --verbose --model
+ID --dangerously-skip-permissions --append-system-prompt-file ...`; the container is the sandbox),
+the prompt arrives on stdin, later rounds and `continue` use `--resume`, and the rules are the
+harness core + the Claude Code adapter + the delegate rules, composed at each start. The STATUS
+block, scope gate, verify retries, nudges, `report`, `diff`, `peek`, `stop` and `chain` are
+unchanged: `lib/report.py` reads Claude's stream-json beside opencode's events.
+
+Configuration (`config.example.env`): `DELEGATE_CLAUDE_TOKEN_FILE`, `DELEGATE_CLAUDE_SONNET`,
+`DELEGATE_CLAUDE_OPUS` (the model ids are config, never code), `DELEGATE_BUDGET`,
+`DELEGATE_CLAUDE_WEEKLY_USD`. The worker image carries Claude Code at a pinned version
+(`CLAUDE_CODE_VERSION` in `worker/Dockerfile`, with the registry's integrity hash; the build
+refuses a mismatch, and the box never self-updates).
+
+**The token.** The worker never sees your interactive login. Make a long-lived, inference-only token
+once with `claude setup-token` and store it, alone on one line, in a file of mode 600 outside every
+repo; name it in `DELEGATE_CLAUDE_TOKEN_FILE`. A missing, unreadable, empty, group/world-readable,
+multi-line or oddly shaped file fails the round in words before a worktree or container exists. The
+file is mounted read-only at `/run/secrets/claude_token` for the worker's own round only (never a
+verify or an `exec`); the entrypoint reads it and exports `CLAUDE_CODE_OAUTH_TOKEN` to the CLI's
+environment. It is on no command line, in no `docker run` line and in no log; whatever a worker
+echoes, the harness scrubs the token (and anything token-shaped) from the round's `events.jsonl`,
+`stderr.log` and the CLI's session store before anything reads them (`lib/claude-token.py`), so it
+reaches no report or ledger row. `delegate doctor` prints the token file's state and age. **Accepted
+risk:** a worker that holds a token and has internet egress could leak it. The token is
+inference-only and revocable (run `claude setup-token` again and revoke the old one on the account
+page), the egress filter logs every host, and `--here` never runs a Claude worker (it is unsandboxed).
+Usage counts against your Claude plan like any of your sessions. `DELEGATE_CLAUDE_SONNET`/`_OPUS`
+being set also adds `api.anthropic.com` to the egress allowlist.
+
+**Routing: who works a step.** An `auto` step is decided by the **dial**, one setting printed by
+`doctor`, at the top of every report and in every chain summary (`delegate budget [frugal | balanced
+| fast]` shows or sets it in the config):
+
+| Dial | An `auto` step starts on | When it fails (after its retries) |
+|---|---|---|
+| `frugal` | `local` | `local-hard`, then stop |
+| `balanced` (default) | `local` | `local-hard`, then **one** `sonnet` round, then stop |
+| `fast` | `sonnet` | `opus` once, then stop |
+
+An explicit tier (a plan's `"worker"`, or `--worker` on the command line) is never changed by the
+dial; an explicit `local` keeps its one last round on the hard model, and an explicit `local-hard`,
+`sonnet` or `opus` has nothing above it. A `blocked` step still stops the chain at once: that is a
+decision only the orchestrator can make, whatever the dial. A step bound by a standing order
+(security boundaries, money, firmware boundaries, release signing) carries its tier and
+`"why": "<the order>"`; `delegate chain --check` refuses `local`, `local-hard` and `auto` on a step
+whose `why` names one (whole words: security, auth, token, credential, sandbox, untrusted, crypto,
+permission, signing, firmware, money, payment, boundary, ...). The chain prints each step's tier
+and why. A tier change in a retry is `delegate continue ID --worker TIER`: between the local worker
+and a Claude worker the session cannot carry over, so that round starts a fresh session and is
+given the specification again; sonnet to opus keeps the session.
+
+**The weekly cap (optional).** `DELEGATE_CLAUDE_WEEKLY_USD` (unset: no cap) is compared with the
+Claude workers' spend over the last seven UTC days, from the ledger's `cost_usd`. Reached, `auto`
+steps run `local` whatever the dial, no Claude rung is climbed, and an explicit `sonnet`/`opus`
+step stops the chain (exit 3, step status `budget`) with the spend and the cap in words. Claude
+Code's own plan percentage is not readable by a program: the cap is the ledger's figure, and the
+dial is how you apply what you see on your usage page.
+
+**What it cost: `delegate usage [--week | --since YYYY-MM-DD] [--json]`.** The Claude workers' spend
+by day, task and slice (chain), from the ledger. Every round row gains `worker` (the tier) and, for
+Claude rounds, `tokens_in`, `tokens_out`, `tokens_cache` and `cost_usd` (the CLI's own figure);
+the round report prints the same on a `usage:` line. A stream that ends without a `result` event, or
+whose last run failed, is a `worker-error` round; a STATUS line inside a tool result is never the
+worker's closing block.
+
 ### Runners
 
 | `DELEGATE_RUNNER` | Worker runs as | Gets | Use when |
@@ -851,6 +922,9 @@ So it gets exactly what the task needs.
   that runs on the host at the harness's next commit. Host-side git on a worktree pins
   `--git-dir`, disables hooks and fsmonitor, and restores (and flags) a tampered `.git` pointer.
 - **No** docker socket, root, capabilities, devices (GPU/USB), host home or SSH keys.
+- **A Claude worker's token** (`--worker sonnet | opus`) is the one credential it holds, handed to
+  the CLI only as an environment variable by the entrypoint, scrubbed from every log, and an
+  accepted risk with internet egress; see "Claude workers" above.
 - **Network (`DELEGATE_EGRESS=filtered`, the default):** each task's network is `--internal`.
   The only way out is the `delegate-egress` proxy, which allows the model endpoint host(s) and the
   public internet, and refuses private ranges, the docker host and link-local/metadata, judged by the
@@ -891,6 +965,9 @@ lib/report.py                 events.jsonl + git + verify -> report.md / report.
 lib/ledger.py                 the telemetry ledger: JSONL protocol, R4 timeline derivation
 lib/taskstate.py              one read-only task state -> `top`, `list`, `chain` (and a CLI)
 lib/probe.py                  tool-calling probe used by doctor
+lib/route.py                  who works a step: tiers, the usage dial, the weekly cap
+lib/claude-token.py           the Claude token file: validate, scrub from logs, age
+lib/delegate-claude.sh        how a Claude worker is started (fixed flags, rules, --resume)
 lib/render-opencode-config.py DELEGATE_* env -> opencode.json (one provider, key by file)
 opencode/                     worker rules, UI-verification rules, plugins (mounted live into
                               the container: edit them without rebuilding the image)

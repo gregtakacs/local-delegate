@@ -326,24 +326,29 @@ def _dict(value: Any) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+_REPORT = None
+
+
+def _report_module():
+    """lib/report.py, loaded by path (this module is imported both with and without lib/ on
+    sys.path): the one reader of a round's events file, opencode's and Claude Code's alike."""
+    global _REPORT
+    if _REPORT is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "delegate_report", os.path.join(os.path.dirname(os.path.abspath(__file__)), "report.py"))
+        _REPORT = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_REPORT)
+    return _REPORT
+
+
 def _events(events_path: str) -> Iterator[dict]:
-    """Every JSON-object line of an events file. Unparsable lines are skipped; a missing file is
+    """Every event of an events file, in order: a Claude Code stream arrives normalised to the
+    opencode event shapes (report.read_events). Unparsable lines are skipped; a missing file is
     simply no events."""
-    try:
-        f = open(events_path, encoding="utf-8", errors="replace")
-    except OSError:
-        return
-    with f:
-        for raw in f:
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                e = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(e, dict):
-                yield e
+    for e in _report_module().read_events(events_path):
+        if e.get("type") not in ("_unparsed", "_claude_meta"):
+            yield e
 
 
 def _new_step(start: int | None) -> dict:
@@ -474,8 +479,35 @@ ROUND_KEYS = (
     "todos_done", "todos_total", "todos", "worker_report", "retries", "round_start", "round_end",
     "duration_s", "steps", "input_tokens", "output_tokens", "reasoning_tokens",
     "cache_read", "cache_write", "final_context_tokens", "diff_lines",
+    "worker", "tokens_in", "tokens_out", "tokens_cache", "cost_usd",
     "source", "ts",
 )
+
+# The worker tiers a round row may name (docs/specs/claude-worker-design.md A.1/A.4). The last
+# five fields before `source` are the Claude worker's: `worker` is on every row (an older row, or
+# one whose record has no tier, reads as local), the four usage fields are null on a local row.
+# They are added without a schema bump: a reader that does not know them ignores them, and a
+# bump would hide every new row from an older build of this tool.
+WORKERS = ("local", "local-hard", "sonnet", "opus")
+CLAUDE_WORKERS = ("sonnet", "opus")
+USAGE_TOKEN_CAP = 10 ** 12
+USAGE_COST_CAP = 10 ** 6
+
+
+def _tokens(value: Any) -> int | float | None:
+    """A token count out of a report: a plain number from 0 to a sane cap, else null (a worker
+    controls these numbers, so nothing else is believed)."""
+    n = _num(value)
+    if n is None or n != n or n < 0 or n > USAGE_TOKEN_CAP:
+        return None
+    return n
+
+
+def _cost(value: Any) -> float | None:
+    n = _num(value)
+    if n is None or n != n or n < 0 or n > USAGE_COST_CAP:
+        return None
+    return float(n)
 
 
 def _num(value: Any) -> int | float | None:
@@ -777,6 +809,12 @@ def build_round_row(report: Mapping[str, Any], extra: Mapping[str, Any] | None =
     if worker_report is None:
         worker_report = report.get("worker_report")
     rnd = _num(report.get("round"))
+    effort = pick("effort") or "normal"
+    worker = pick("worker")
+    if worker not in WORKERS:                 # no tier on record (or a label this build never wrote)
+        worker = "local-hard" if effort == "hard" else "local"
+    elif worker == "local" and effort == "hard":
+        worker = "local-hard"
     row: dict[str, Any] = {
         "task_id": pick("task_id"), "slug": pick("slug"), "repo": pick("repo"),
         "project": pick("project") or project_of("", pick("repo")),
@@ -786,7 +824,7 @@ def build_round_row(report: Mapping[str, Any], extra: Mapping[str, Any] | None =
         "base_ref": pick("base_ref"), "base_sha": pick("base_sha"),
         "verify": pick("verify") or None,
         "endpoint": pick("endpoint"), "model": pick("model"),
-        "effort": pick("effort") or "normal", "effort_source": pick("effort_source"),
+        "effort": effort, "effort_source": pick("effort_source"),
         "delegate_version": pick("delegate_version"),
         "rules_hash": pick("rules_hash"),
         # the design stores image_stamp empty (not null) on the native runner and when the
@@ -822,6 +860,9 @@ def build_round_row(report: Mapping[str, Any], extra: Mapping[str, Any] | None =
         "cache_write": _num(totals.get("cache_write")) if totals else None,
         "final_context_tokens": _num(report.get("final_context_tokens")),
         "diff_lines": _num(extra.get("diff_lines")),
+        "worker": worker,
+        "tokens_in": _tokens(pick("tokens_in")), "tokens_out": _tokens(pick("tokens_out")),
+        "tokens_cache": _tokens(pick("tokens_cache")), "cost_usd": _cost(pick("cost_usd")),
         "source": extra.get("source", ""),
         "ts": extra.get("ts"),
     }
@@ -1040,6 +1081,7 @@ def _import_round(ledger_path: str, task_dir: str, round_no: int, task_id: str,
         "chain": meta.get("CHAIN") or None,
         "base_ref": meta.get("BASE_REF") or None, "base_sha": meta.get("BASE_SHA") or None,
         "verify": meta.get("VERIFY") or None, "runner": meta.get("RUNNER") or None,
+        "worker": meta.get("WORKER") or None,
         "orchestrator": meta.get("ORCH") or None,
         "orchestrator_session": meta.get("ORCH_SESSION") or None,
         "launch_sha256": launch,
@@ -1191,6 +1233,66 @@ def read_stats_rows(ledger_path: str) -> dict:
                 out["filtered"] += 1
                 continue
             out["rows"].append(row)
+    return out
+
+
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _day_of(row: Mapping[str, Any]) -> str | None:
+    """The UTC day a round row belongs to: its `ts`, else its `round_end`; null when neither is a
+    date string (such a row is counted apart, never placed on a day it did not happen on)."""
+    for key in ("ts", "round_end"):
+        v = row.get(key)
+        if isinstance(v, str) and _DAY.fullmatch(v[:10]):
+            return v[:10]
+    return None
+
+
+def _label(value: Any, none_label: str) -> str:
+    return value[:120] if isinstance(value, str) and value else none_label
+
+
+def claude_usage(ledger_path: str, since: str = "") -> dict:
+    """What the Claude workers (`sonnet`, `opus`) spent, from the ledger's round rows: JSON-ready
+    `{"since", "total_usd", "rounds", "days", "tasks", "slices", "undated_usd", "skipped"}`.
+    `days`/`tasks`/`slices` map a day (UTC) / task id / chain to `{usd, rounds, tokens_in,
+    tokens_out, tokens_cache}`. `since` (YYYY-MM-DD) keeps rows from that day on; a row with no
+    date cannot be placed and is left out then, counted in `undated_usd` otherwise. Every figure is
+    clamped as the row builder clamps it: a row can raise a total by what a real round could cost,
+    never lower it or turn it to NaN. A missing or unreadable ledger is an honest zero."""
+    data = read_stats_rows(ledger_path)
+    out: dict[str, Any] = {"since": since or None, "total_usd": 0.0, "rounds": 0, "days": {},
+                           "tasks": {}, "slices": {}, "undated_usd": 0.0, "skipped": data["skipped"]}
+
+    def add(group: dict, key: str, usd: float, row: Mapping[str, Any]) -> None:
+        g = group.setdefault(key, {"usd": 0.0, "rounds": 0, "tokens_in": 0, "tokens_out": 0,
+                                   "tokens_cache": 0})
+        g["usd"] += usd
+        g["rounds"] += 1
+        for f in ("tokens_in", "tokens_out", "tokens_cache"):
+            g[f] += _tokens(row.get(f)) or 0
+
+    for row in data["rows"]:
+        if row.get("kind") != "round" or row.get("worker") not in CLAUDE_WORKERS:
+            continue
+        day = _day_of(row)
+        if since and (day is None or day < since):
+            continue
+        usd = _cost(row.get("cost_usd")) or 0.0
+        out["total_usd"] += usd
+        out["rounds"] += 1
+        if day is None:
+            out["undated_usd"] += usd
+        else:
+            add(out["days"], day, usd, row)
+        add(out["tasks"], _label(row.get("task_id"), "(unknown task)"), usd, row)
+        add(out["slices"], _label(row.get("chain"), "(no chain)"), usd, row)
+    out["total_usd"] = round(out["total_usd"], 6)
+    out["undated_usd"] = round(out["undated_usd"], 6)
+    for group in (out["days"], out["tasks"], out["slices"]):
+        for g in group.values():
+            g["usd"] = round(g["usd"], 6)
     return out
 
 

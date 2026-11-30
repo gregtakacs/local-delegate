@@ -132,6 +132,19 @@ must be clean when the chain starts. Each accepted step is committed on the CURR
 ("<chain>: <step>"), so the slice is one commit per step there instead of a delegate/ branch.
 A failing step's changes stay uncommitted in the checkout; re-running resumes it.
 
+A step's worker. `"worker"` on a step (or the plan, as every step's default) is `auto` (the
+default), `local`, `local-hard`, `sonnet` or `opus`. `auto` is decided by the owner's usage dial
+(`delegate budget frugal|balanced|fast`, lib/route.py): frugal and balanced start local, fast starts
+on sonnet; a step that fails after its retries climbs one rung at a time (frugal: the hard model;
+balanced: the hard model, then one sonnet round; fast: one opus round) and then the chain stops, exit
+3. An explicit tier is never changed by the dial and never climbs past its own escalation. A step
+bound by a standing order (security boundaries, money, firmware, release signing, ...) names its
+tier and says why: `"worker": "opus", "why": "auth: token handling"`; `--check` refuses `local`,
+`local-hard` and `auto` on a step whose `why` names such an order. `DELEGATE_CLAUDE_WEEKLY_USD` caps
+the Claude workers' spend over the last seven days (the ledger's figure): reached, `auto` steps run
+local and an explicit sonnet/opus step stops the chain with status `budget` (exit 3). The chain
+prints each step's tier and the reason, and the dial in every summary.
+
 Nothing here reviews code. That is the orchestrator's job, once, at the end of the slice.
 """
 import hashlib
@@ -149,6 +162,7 @@ import taskstate                                                      # the task
 import ledger                                                         # the chain row (T2-F)
 import launch                                                         # the launch fingerprint
 import newtests                                                       # the line printed for unrun new tests
+import route                                                          # who works a step: tiers, the dial, the cap
 
 ME = Path(__file__).resolve()
 DELEGATE = os.environ.get("DELEGATE_CHAIN_BIN") or str(ME.parent.parent / "bin" / "delegate")   # override: tests
@@ -503,6 +517,55 @@ def lint_plan(plan):
         die("\n".join(dict.fromkeys(misses)), 2)
 
 
+def step_worker(plan, s):
+    """A step's tier: its own `worker`, else the plan's, else `auto`."""
+    return s.get("worker", plan.get("worker", "auto"))
+
+
+def lint_workers(plan):
+    """The `worker` and `why` keys, and the standing orders (B.1): refused (exit 2) before any state
+    is written. A step bound by a security/money/firmware/signing order, named in its `why`, must
+    carry an explicit sonnet or opus: `local`, `local-hard` and `auto` (which may resolve to local)
+    are refused. Also refuses a bad dial or cap in the environment, in words."""
+    bad = []
+    try:
+        route.check_worker(plan.get("worker", "auto"))
+    except route.Bad as e:
+        bad.append(f"plan: {e}")
+    for s in plan["steps"]:
+        try:
+            route.check_worker(s.get("worker", "auto"))
+        except route.Bad as e:
+            bad.append(f"step {s['name']}: {e}")
+        why = s.get("why")
+        if why is not None and not isinstance(why, str):
+            bad.append(f"step {s['name']}: 'why' must be a string (the standing order or the stated judgment)")
+        elif route.is_security(why) and step_worker(plan, s) not in route.CLAUDE_TIERS:
+            bad.append(f"step {s['name']}: its why ({why!r}) names a security, money, firmware or signing "
+                       f"order, which a Claude worker implements: set \"worker\" to \"sonnet\" or \"opus\" "
+                       f"(it is {step_worker(plan, s)!r} here)")
+    try:
+        route.Budget()
+    except route.Bad as e:
+        bad.append(str(e))
+    if bad:
+        die("\n".join(bad), 2)
+
+
+def budget_now():
+    """The dial, the cap and this week's spend as of now (the ledger moves while a chain runs)."""
+    return route.Budget()
+
+
+def tier_args(tier):
+    """The `delegate run`/`continue` flags that put a step on a tier."""
+    if tier == "local-hard":
+        return ["--hard"]
+    if tier in route.CLAUDE_TIERS:
+        return ["--worker", tier]
+    return []
+
+
 def check_plan(plan):
     """`delegate chain PLAN --check`: the lint's verdict for every step, and each step's verify
     exactly as the chain will run it (minus the scope gate it adds), so the reviewer reads the
@@ -511,6 +574,9 @@ def check_plan(plan):
     and a plan that hard-marks all of its own work is not reading its own steps. It is a warning
     only: `--check`'s exit code does not change, and nothing is refused."""
     steps = plan["steps"]
+    bud = budget_now()
+    print(f"  dial: {bud.dial}" + (f"   weekly cap: ${bud.cap:.2f} (spent ${bud.spent:.2f} this week)"
+                                   if bud.cap is not None else ""))
     if len(steps) > 1 and all(bool(s.get("hard")) for s in steps):
         print("  warning: every step is marked hard: hard is for steps that guard a boundary or "
               "carry real algorithmic difficulty; routine steps (UI plumbing, tests, docs, "
@@ -523,6 +589,8 @@ def check_plan(plan):
         else:
             print(f"  gate: {plan['gate'].strip()}  (every step runs it)")
     for i, s in enumerate(plan["steps"], 1):
+        tier, why = route.resolve_start(step_worker(plan, s), bud, bool(step_model(plan, s)))
+        wk = f"       worker: {tier or 'STOP'} ({why}{'; ' + s['why'] if s.get('why') else ''})"
         if s.get("scope"):
             print(f"  {i}. {s['name']}  scope: {len(s['scope'])} entries, "
                   f"owned: {len(s.get('_owned') or [])} (all covered)"
@@ -532,6 +600,7 @@ def check_plan(plan):
             print(f"  {i}. {s['name']}  no scope"
                   + ("  [image: the chain rebuilds .delegate/ and re-verifies in the new image]"
                      if s.get("image") else ""))
+        print(wk)
         for line in s["verify"].splitlines() or [""]:
             print(f"       verify: {line}")
 
@@ -811,6 +880,7 @@ def load_plan(path, lint=False):
         lint_plan(plan)
         lint_gate(plan)
         lint_image(plan)
+        lint_workers(plan)
     return plan
 
 
@@ -904,14 +974,30 @@ def step_model(plan, s):
     return ["--hard"] if s.get("xhigh", plan.get("xhigh", False)) is True else []
 
 
-def escalation_left(plan, s, escalated):
-    """One last round on the hard model after a normal-model step spends its retries: true when
-    this run has not escalated the step yet, the step did not already run on it, the plan allows
-    it (`"escalate": false` turns it off), and the hard model is a different model."""
-    if escalated or step_model(plan, s) or plan.get("escalate", True) is False:
-        return False
+def recorded_tier(meta):
+    """The tier a task is on, from its meta.env (WORKER, and EFFORT for the local hard level); None
+    when there is no record (a task from before tiers existed reads as local)."""
+    if not meta:
+        return None
+    w = meta.get("WORKER") or "local"
+    if w in route.CLAUDE_TIERS:
+        return w
+    return "local-hard" if meta.get("EFFORT") == "hard" else "local"
+
+
+def hard_model_differs():
+    """The hard model is a different model from the normal one (else a round on it is no escalation)."""
     nm, hm = os.environ.get("DELEGATE_MODEL"), os.environ.get("DELEGATE_MODEL_HARD")
     return not (nm and hm and nm == hm)
+
+
+def budget_stop(plan, st, rec, label, words):
+    """Stop the chain, exit 3, step status `budget`: the spend and the cap in words, and what to do."""
+    rec["status"] = "budget"
+    save_state(plan, st)
+    print_status(plan)
+    die(f"{label}: stopped on budget: {words}. Raise DELEGATE_CLAUDE_WEEKLY_USD, wait for the week to roll over, "
+        f"or give the step a different worker; then re-run the chain.", 3)
 
 
 def run(plan):
@@ -991,14 +1077,27 @@ def run(plan):
             if rep is None:
                 die(f"{label}: finishing round {n} produced no report (exit {r.returncode}): "
                     f"`delegate finish {tid}` (then `delegate report {tid}`)", 2)
-        hard = step_model(plan, s)
-        escalated = False
+        xhigh = bool(step_model(plan, s))
+        wk = step_worker(plan, s)
+        climbed = []                    # the tiers this run escalated the step to
         verify = step_verify(s, None if here else base)
+        bud = budget_now()
+        cur_tier, why_tier = route.resolve_start(wk, bud, xhigh)
+        if n is not None:               # a step already under way keeps the tier its task is on
+            cur_tier = recorded_tier(task_meta(tid)) or cur_tier
+            why_tier = "the task's own tier"
+        rec = st["steps"].setdefault(s["name"], {})
+        if cur_tier is None:
+            budget_stop(plan, st, rec, label, why_tier[len("budget: "):]) if why_tier.startswith("budget") \
+                else die(f"{label}: {why_tier}", 2)
+        if cur_tier != "local":        # a local step's record stays exactly as it always was
+            rec["worker"] = cur_tier
+        note(f"{label}: worker {cur_tier} ({why_tier}{'; ' + s['why'] if s.get('why') else ''})")
         if n is None:
             note(f"{label}: starting " + ("in place" if here else f"from {base}"))
             r = subprocess.run([DELEGATE, "run", s["_spec"], "--repo", plan["repo"], "--name", s["name"],
                                 *([] if here else ["--base", base]), "--verify", verify, *common,
-                                *step_access(plan, s), *hard, *step_verify_retries(plan, s)],
+                                *step_access(plan, s), *tier_args(cur_tier), *step_verify_retries(plan, s)],
                                stdout=subprocess.DEVNULL)
             if r.returncode not in (0,):
                 n, rep = last_report(tid)
@@ -1009,7 +1108,7 @@ def run(plan):
             n, rep = last_report(tid)
             stt = (rep or {}).get("status")
             rec = st["steps"].setdefault(s["name"], {})
-            rec.update({"status": stt, "rounds": n})
+            rec.update({"status": stt, "rounds": n, **({"worker": cur_tier} if cur_tier != "local" else {})})
             save_state(plan, st)
             if s.get("image") and stt in ("done", "done-but-verify-failed") and rec.get("image_round") != n:
                 # The round's contract, stated above: its verify passed (or failed) in the OLD
@@ -1073,17 +1172,31 @@ def run(plan):
                                  f"(delegate chain {plan['_path']} --check), then re-run the chain."
                                  for p in named), 3)
             escalate = False
+            round_args = ["--hard"] if cur_tier == "local-hard" else []
+            if cur_tier in route.CLAUDE_TIERS and budget_now().capped:
+                budget_stop(plan, st, rec, label, budget_now().cap_words())      # the spend moved: stop, say why
             if tries >= retries:
-                if not escalation_left(plan, s, escalated):
+                nxt, nwhy = route.next_rung(wk, budget_now(), cur_tier, hard_model_differs(),
+                                            plan.get("escalate", True) is not False)
+                if nxt is None and nwhy.startswith("budget"):
+                    budget_stop(plan, st, rec, label, nwhy[len("budget: "):])
+                if nxt is None:
                     print_status(plan)
+                    ran = ("" if not climbed else " and one round on the hard model" if climbed == ["local-hard"]
+                           else " and one round each on " + ", ".join(climbed))
                     die(f"{label} still '{stt}' after {tries} retr{'y' if tries == 1 else 'ies'}"
-                        f"{' and one round on the hard model' if escalated else ''}: "
+                        f"{ran}: "
                         f"`delegate report {tid}`. Fix the spec or send feedback, then re-run the chain.", 3)
-                escalated = escalate = True
+                escalate = True
+                climbed.append(nxt)
+                cur_tier = nxt
+                round_args = tier_args(nxt)
                 rec["escalated_round"] = n + 1
+                rec["worker"] = nxt
                 save_state(plan, st)
                 note(f"{label}: {stt} after {tries} retr{'y' if tries == 1 else 'ies'} — one last "
-                     f"round on the hard model, in the same session")
+                     + ("round on the hard model, in the same session" if nxt == "local-hard"
+                        else f"round on {nxt} ({nwhy})"))
             else:
                 tries += 1
                 note(f"{label}: {stt} — retry {tries}/{retries} in the same session")
@@ -1094,7 +1207,7 @@ def run(plan):
             # the plan's verify, not the one the task was started with: an edited plan takes effect
             subprocess.run([DELEGATE, "continue", tid, str(msg_file),
                             "--verify", step_verify(s, None if here else base),
-                            *step_verify_retries(plan, s), *(["--hard"] if escalate else hard)],
+                            *step_verify_retries(plan, s), *round_args],
                            stdout=subprocess.DEVNULL)
         base = f"delegate/{s['name']}"
 
@@ -1110,9 +1223,11 @@ def run(plan):
     except OSError:
         pass
     print(f"# chain {plan['name']}: all {len(plan['steps'])} steps done in {int((time.time() - t0) / 60)} min")
+    print(f"dial: {route.parse_dial(os.environ.get('DELEGATE_BUDGET'))}")
     print()
     for i, name, stt, n in status(plan):
-        print(f"  {i}. {name:<36} {stt:<10} rounds {n}")
+        wtier = (st["steps"].get(name) or {}).get("worker")
+        print(f"  {i}. {name:<36} {stt:<10} rounds {n}" + (f"   worker {wtier}" if wtier else ""))
     if here:
         start = st.get("start_head") or "HEAD"
         stat = sh(["git", "-C", plan["repo"], "diff", "--stat=120", start, "HEAD"]).stdout.strip()
