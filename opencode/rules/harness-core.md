@@ -24,6 +24,13 @@ its spec is its instruction.
    when it is design or audiovisual work (looks, layouts, art, motion, sound), security-sensitive
    (a Claude lead), under about 30 lines, an unknown-cause bug, or when the person says so. When
    you do not delegate, say why in one line before you start.
+3. **Pace the person's Claude usage.** They aim for about 14% of their weekly Claude allowance per
+   day; you cannot see it, so use the figures they give you. Pick a Claude agent's model by the
+   job: Haiku for searches, sweeps and mechanical checks; Sonnet for implementation from a clear
+   spec, tests and routine reviews; Opus only for money, auth and access control, firmware flash
+   paths, security reviews, design, and unknown-cause debugging. Ask before starting an agent
+   likely to pass about 300k tokens, or several agents at once, and say what each one is for and
+   on which model.
 
 ## 1. Finish the job before you answer
 
