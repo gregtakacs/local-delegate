@@ -114,6 +114,18 @@ and runs the chain itself.
   step must run the full gate; and you run the full gate yourself, once, on a clean squash of the
   slice (Phase 4) — which is what makes the step-level skip a saving rather than a hole. A plan
   with no `"step_gate"` is one level, as before: every step runs the gate.
+- **The round must fit the gate, about three times.** A worker runs its verify more than once in a
+  round (a failure, a fix, the run again), and a round past `"timeout"` (default 5400 s) is cut off
+  and costs a whole retry. Measured (gorb-os and orb-os-net v1.9.16, 2026-11-30): every hard step's
+  first round timed out at ~88 min with 45 to 67 min of it inside the gate: gorb-os's full gate is
+  ~25 min, so a `"hard"` step there cannot fit three runs and its work in 90 min; orb-os-net's full
+  test run is ~9 min and was run four times. So, before you run the plan:
+  - set the plan's `"timeout"` to at least work time plus three gate runs (gorb-os firmware slices:
+    9000 or more);
+  - give the plan a `"step_gate"` so only the hard and last steps pay the full gate;
+  - and say in every spec: "while you work, run only this step's own tests; run the verify command
+    once at the end, and again only after a fix" (the worker otherwise re-runs the whole gate to
+    check each small change).
 - **The brief names the repo's gate, never its shell.** Give the design task the one command the
   repo's docs name as the worker's full gate (`make check-sandbox`, `npm test`, …) and nothing
   more; a brief that dictates toolchain setup gets it re-typed in every step, which is where

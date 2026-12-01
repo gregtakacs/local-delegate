@@ -50,6 +50,10 @@ sandbox: a worker facing a gate it cannot pass in its environment patches the te
 1. `<command>` → <expected>
 2. `<command>` → <expected>
 
+While you work, run only this step's own tests. Run the verify command once at the end of the
+round, and again only after a fix: the round has a time limit, and the full gate can take most of
+it.
+
 ## Out of scope
 
 - <things a helpful worker might add but must not: other routes, styling, refactors of X>
