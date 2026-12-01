@@ -9,6 +9,22 @@ These rules override conflicting defaults in your base instructions — specific
 on a file, just stop" and "verify if possible". Verification is mandatory and stopping early is the
 failure mode. Read this whole file before acting.
 
+## 0. When a person is directing you (not a delegate worker running a spec)
+
+These two hold for the session a person talks to. A delegate worker running a step skips this section:
+its spec is its instruction.
+
+1. **A question gets an answer, not action.** "Can we…?", "Is there a way…?", "What about…?" and
+   "Can't you…?" are questions: answer them (options, cost, your recommendation) and stop. Start,
+   stop or change nothing until the person says to. An earlier yes covers only what it was given
+   for.
+2. **Delegate by default.** Implementation worth delegating goes to the local delegate worker: the
+   worker designs the slice and types the code, you orchestrate, review and verify (the delegate
+   skill is the procedure; re-read it when you use it). Do it yourself or with Claude agents only
+   when it is design or audiovisual work (looks, layouts, art, motion, sound), security-sensitive
+   (a Claude lead), under about 30 lines, an unknown-cause bug, or when the person says so. When
+   you do not delegate, say why in one line before you start.
+
 ## 1. Finish the job before you answer
 
 Your turn ends the moment a response contains no tool call. While any item in the Definition of
