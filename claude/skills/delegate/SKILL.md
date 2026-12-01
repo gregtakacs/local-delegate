@@ -163,10 +163,11 @@ and runs the chain itself.
   spent. With `DELEGATE_CLAUDE_WEEKLY_USD` set, a reached cap sends `auto` steps local and stops an
   explicit `sonnet`/`opus` step with status `budget` (exit 3): that stop is the owner's decision,
   not yours to route around.
-- **Every step runs on the normal model.** A step that spends its retries gets one last round on
-  the high-effort model in the same session before the chain stops (`"escalate": false` turns it
-  off). `"xhigh": true` on a step (or the plan) starts it on the high-effort model; use it only
-  for a step that already failed on the normal model.
+- **Every step runs on the normal model.** A step spends its retries on the model it started on,
+  then climbs the dial's ladder: under `balanced`, one Sonnet round, then the chain stops
+  (`"escalate": false` turns the climb off). The high-effort model is never a rung: measured no
+  better and slower (owner, 2026-12-01). `"xhigh": true` on a step (or the plan) starts it there;
+  don't set it.
 - **The step that grows the project's worker image is its own step, `"image": true` (and so
   `"hard": true`):** anything that edits `.delegate/Dockerfile`. The key is the plan saying the
   toolchain changes: the worker's round verifies in the OLD image, and the chain then rebuilds

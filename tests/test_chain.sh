@@ -90,29 +90,26 @@ printf '{"name":"t","repo":"%s","base":"main","retries":1,"steps":[{"name":"a","
 python3 $here/lib/chain.py $T/plan.json >/dev/null 2>&1; rc=$?
 check "a hard step runs on the normal model, an xhigh step on the hard one" \
   '[ $rc = 0 ] && [ "$(cat $DELEGATE_STATE/hard-runs 2>/dev/null)" = run ]'
-# 5c. a normal-model step that spends its retries gets one last round on the hard model
+# 5c. a step that spends its retries is never moved to the hard model (owner 2026-12-01): its retries
+#     run on the level it started on, and with no Claude tier configured there is no rung above, so
+#     the chain stops
 rm -rf $DELEGATE_STATE; mkdir -p $DELEGATE_STATE
 printf 'partial\npartial\ndone\n' > $SCRIPT/a; printf '{"name":"t","repo":"%s","base":"main","retries":1,"steps":[{"name":"a","spec":"docs/a.md","verify":"true"},{"name":"b","spec":"docs/b.md","verify":"true"}]}' "$T/repo" > $T/plan.json
 python3 $here/lib/chain.py $T/plan.json > $T/o5c 2>&1; rc=$?
-check "spent retries escalate once to the hard model, which can finish the step" \
-  '[ $rc = 0 ] && [ -d $DELEGATE_STATE/repo-a/rounds/3 ] && [ "$(cat $DELEGATE_STATE/hard-continues)" = repo-a ] && grep -q "one last round on the hard model" $T/o5c'
-check "the escalated round is recorded" \
-  "python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))[\"steps\"][\"a\"].get(\"escalated_round\")==3 else 1)' $DELEGATE_STATE/chains/t.json"
+check "spent retries never escalate to the hard model: the chain stops after them" \
+  '[ $rc = 3 ] && [ -d $DELEGATE_STATE/repo-a/rounds/2 ] && [ ! -d $DELEGATE_STATE/repo-a/rounds/3 ] && [ ! -f $DELEGATE_STATE/hard-continues ] && ! grep -q "hard model" $T/o5c'
 rm -rf $DELEGATE_STATE; mkdir -p $DELEGATE_STATE
-printf 'partial\npartial\npartial\npartial\n' > $SCRIPT/a; printf '{"name":"t","repo":"%s","base":"main","retries":1,"steps":[{"name":"a","spec":"docs/a.md","verify":"true"},{"name":"b","spec":"docs/b.md","verify":"true"}]}' "$T/repo" > $T/plan.json
+printf 'partial\npartial\ndone\n' > $SCRIPT/b
+printf 'done\n' > $SCRIPT/a; printf '{"name":"t","repo":"%s","base":"main","retries":1,"steps":[{"name":"a","spec":"docs/a.md","verify":"true"},{"name":"b","spec":"docs/b.md","verify":"true","xhigh":true}]}' "$T/repo" > $T/plan.json
 python3 $here/lib/chain.py $T/plan.json > $T/o5d 2>&1; rc=$?
-check "…only once: a failed hard round stops the chain" \
-  '[ $rc = 3 ] && [ -d $DELEGATE_STATE/repo-a/rounds/3 ] && [ ! -d $DELEGATE_STATE/repo-a/rounds/4 ] && grep -q "and one round on the hard model" $T/o5d'
+check "an xhigh step spends its retries on the hard model it started on, then stops" \
+  '[ $rc = 3 ] && [ -d $DELEGATE_STATE/repo-b/rounds/2 ] && [ ! -d $DELEGATE_STATE/repo-b/rounds/3 ] && [ "$(cat $DELEGATE_STATE/hard-continues)" = repo-b ]'
 rm -rf $DELEGATE_STATE; mkdir -p $DELEGATE_STATE
+printf 'partial\npartial\npartial\n' > $SCRIPT/a
 printf '{"name":"t","repo":"%s","base":"main","retries":1,"escalate":false,"steps":[{"name":"a","spec":"docs/a.md","verify":"true"}]}' "$T/repo" > $T/plan.json
 python3 $here/lib/chain.py $T/plan.json >/dev/null 2>&1; rc=$?
 check "\"escalate\": false stops after the retries, no hard round" \
   '[ $rc = 3 ] && [ ! -d $DELEGATE_STATE/repo-a/rounds/3 ] && [ ! -f $DELEGATE_STATE/hard-continues ]'
-rm -rf $DELEGATE_STATE; mkdir -p $DELEGATE_STATE
-printf 'partial\npartial\ndone\n' > $SCRIPT/a
-printf '{"name":"t","repo":"%s","base":"main","retries":1,"steps":[{"name":"a","spec":"docs/a.md","verify":"true"}]}' "$T/repo" > $T/plan.json
-DELEGATE_MODEL=m DELEGATE_MODEL_HARD=m python3 $here/lib/chain.py $T/plan.json >/dev/null 2>&1; rc=$?
-check "no escalation when the hard model is the same model" '[ $rc = 3 ] && [ ! -d $DELEGATE_STATE/repo-a/rounds/3 ]'
 plan 2
 # 6. in place: refuses a dirty checkout; otherwise --here, no --base, one commit per accepted step
 rm -rf $DELEGATE_STATE; mkdir -p $DELEGATE_STATE

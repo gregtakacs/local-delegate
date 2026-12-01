@@ -154,13 +154,14 @@ being set also adds `api.anthropic.com` to the egress allowlist.
 
 | Dial | An `auto` step starts on | When it fails (after its retries) |
 |---|---|---|
-| `frugal` | `local` | `local-hard`, then stop |
-| `balanced` (default) | `local` | `local-hard`, then **one** `sonnet` round, then stop |
+| `frugal` | `local` | stop |
+| `balanced` (default) | `local` | **one** `sonnet` round, then stop |
 | `fast` | `sonnet` | `opus` once, then stop |
 
 An explicit tier (a plan's `"worker"`, or `--worker` on the command line) is never changed by the
-dial; an explicit `local` keeps its one last round on the hard model, and an explicit `local-hard`,
-`sonnet` or `opus` has nothing above it. A `blocked` step still stops the chain at once: that is a
+dial and never climbs. A step's retries all run on the level it started on (the normal model, or the
+hard one for an `"xhigh": true` step); the hard model is no rung of any ladder (measured no better
+than the normal one, and slower: LLM-Stats 2026-11-effort-medium-vs-xhigh; owner 2026-12-01). A `blocked` step still stops the chain at once: that is a
 decision only the orchestrator can make, whatever the dial. A step bound by a standing order
 (security boundaries, money, firmware boundaries, release signing) carries its tier and
 `"why": "<the order>"`; `delegate chain --check` refuses `local`, `local-hard` and `auto` on a step

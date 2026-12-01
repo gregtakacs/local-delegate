@@ -38,10 +38,14 @@ WORKERS = ("auto",) + TIERS
 DEFAULT_DIAL = "balanced"
 WEEK_DAYS = 7
 
-# The ladders an `auto` step climbs, by dial.
+# The ladders an `auto` step climbs, by dial. The hard (xhigh) level is no rung: measured
+# (LLM-Stats 2026-11-effort-medium-vs-xhigh) it matched medium on quality and took 25-70% longer,
+# and on gorb-os v1.9.16 a step that climbed to it spent a 68-minute round blocked before Sonnet
+# finished it. A failing step spends its retries on the level it started on, then climbs. A step
+# started on the hard level (`"xhigh": true`) sits on the `local` rung (owner, 2026-12-01).
 LADDERS = {
-    "frugal": ("local", "local-hard"),
-    "balanced": ("local", "local-hard", "sonnet"),
+    "frugal": ("local",),
+    "balanced": ("local", "sonnet"),
     "fast": ("sonnet", "opus"),
 }
 # Words in a step's `why` that name one of the standing orders that keep a step off the local
@@ -169,26 +173,25 @@ def resolve_start(worker, budget, xhigh=False):
     return first, why
 
 
-def next_rung(worker, budget, current, hard_ok=True, escalate=True):
+def next_rung(worker, budget, current, escalate=True):
     """(tier, reason) the step moves to after `current` failed its retries; (None, reason) is the
-    stop. `hard_ok`: the hard model differs from the normal one; `escalate`: the plan allows it."""
+    stop. `escalate`: the plan allows it."""
     if not escalate:
         return None, "escalation is off in the plan"
     if worker == "auto":
         # capped under `fast`, the step started local: it climbs the local rungs, not fast's Claude ones
         ladder = LADDERS["frugal" if budget.capped and budget.dial == "fast" else budget.dial]
-    else:                       # an explicit tier: only today's local -> local-hard, never the dial's
-        ladder = ("local", "local-hard") if worker == "local" else ()
-    above = ladder[ladder.index(current) + 1:] if current in ladder else ()
+    else:                       # an explicit tier never climbs: the dial's rungs are not its own
+        ladder = ()
+    at = "local" if current == "local-hard" else current   # the hard level is the local rung
+    above = ladder[ladder.index(at) + 1:] if at in ladder else ()
     for tier in above:
-        if tier == "local-hard" and not hard_ok:
-            continue
         if tier in CLAUDE_TIERS:
             if tier not in budget.configured:
                 return None, f"{tier} is not configured"
             if budget.capped:
                 return None, f"budget: {budget.cap_words()}"
-        why = f"dial {budget.dial}" if worker == "auto" else "an explicit local step's own escalation"
+        why = f"dial {budget.dial}"
         return tier, f"{why}, after {current} failed"
     return None, "no tier left"
 

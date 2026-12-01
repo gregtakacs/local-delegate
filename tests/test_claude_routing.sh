@@ -114,21 +114,20 @@ fresh() { rm -rf "$DELEGATE_STATE"; mkdir -p "$DELEGATE_STATE"; : > "$DELEGATE_S
 chain() { "${CHE[@]}" "$@" python3 -I "$here/lib/chain.py" "$T/plan.json" > "$T/chain.out" 2> "$T/chain.err"; }
 calls() { cat "$DELEGATE_STATE/calls.log" | sed 's# --repo [^ ]*##; s# --verify .*##; s# /[^ ]*/spec[^ ]*##; s#/[^ ]*chain-retry.md##'; }
 
-# a. the default plan and dial (balanced): local -> local-hard -> one sonnet round -> stop
+# a. the default plan and dial (balanced): local (its retries) -> one sonnet round -> stop; never the hard model
 fresh; plan "$A"; printf 'done-but-verify-failed\ndone-but-verify-failed\ndone-but-verify-failed\n' > "$SCRIPT/a"
 chain DELEGATE_BUDGET=balanced; rc=$?
 check "balanced: a step that keeps failing stops (exit 3)" '[ $rc -eq 3 ]'
 check "balanced: the step started local (no --worker on the run)" '! grep "^run " "$DELEGATE_STATE/calls.log" | grep -q -- "--worker"'
-check "balanced: failing after its retries it climbs to the hard model" 'grep "^continue " "$DELEGATE_STATE/calls.log" | sed -n 1p | grep -q -- "--hard"'
-check "balanced: then one sonnet round" 'grep "^continue " "$DELEGATE_STATE/calls.log" | sed -n 2p | grep -q -- "--worker sonnet"'
-check "balanced: and then it stops: two continues, never opus" '[ "$(grep -c "^continue " "$DELEGATE_STATE/calls.log")" = 2 ] && ! grep -q -- "--worker opus" "$DELEGATE_STATE/calls.log"'
+check "balanced: failing after its retries it goes straight to one sonnet round, never the hard model" 'grep "^continue " "$DELEGATE_STATE/calls.log" | sed -n 1p | grep -q -- "--worker sonnet" && ! grep -q -- "--hard" "$DELEGATE_STATE/calls.log"'
+check "balanced: and then it stops: one continue, never opus" '[ "$(grep -c "^continue " "$DELEGATE_STATE/calls.log")" = 1 ] && ! grep -q -- "--worker opus" "$DELEGATE_STATE/calls.log"'
 check "balanced: the stop says which tiers were tried" 'grep -q "sonnet" "$T/chain.err"'
 check "the chain prints, per step, the tier it resolved to and why" 'grep -q "step 1/1 a: worker local" "$T/chain.err" && grep -q "dial balanced" "$T/chain.err"'
 
-# b. frugal: local -> local-hard -> stop
+# b. frugal: local (its retries) -> stop
 fresh; plan "$A"; printf 'done-but-verify-failed\ndone-but-verify-failed\n' > "$SCRIPT/a"
 chain DELEGATE_BUDGET=frugal; rc=$?
-check "frugal: stops after the hard model, never a Claude round" '[ $rc -eq 3 ] && [ "$(grep -c "^continue " "$DELEGATE_STATE/calls.log")" = 1 ] && ! grep -q -- "--worker" "$DELEGATE_STATE/calls.log"'
+check "frugal: stops after its retries, no hard round and no Claude round" '[ $rc -eq 3 ] && [ "$(grep -c "^continue " "$DELEGATE_STATE/calls.log")" = 0 ] && ! grep -q -- "--worker\|--hard" "$DELEGATE_STATE/calls.log"'
 
 # c. fast: sonnet -> opus -> stop
 fresh; plan "$A"; printf 'done-but-verify-failed\ndone-but-verify-failed\ndone-but-verify-failed\n' > "$SCRIPT/a"
@@ -151,16 +150,16 @@ done
 check "the standing order's why is printed with the tier" 'grep -q "auth boundary" "$T/chain.err"'
 fresh; plan '{"name":"a","spec":"docs/a.md","verify":"true","worker":"local"}'; printf 'done-but-verify-failed\ndone-but-verify-failed\n' > "$SCRIPT/a"
 chain DELEGATE_BUDGET=balanced; rc=$?
-check "explicit local keeps today's escalation (the hard model) and never reaches sonnet, even under balanced" '[ $rc -eq 3 ] && grep "^continue " "$DELEGATE_STATE/calls.log" | grep -q -- "--hard" && ! grep -q -- "--worker" "$DELEGATE_STATE/calls.log"'
+check "explicit local never climbs: no hard round, never sonnet, even under balanced" '[ $rc -eq 3 ] && ! grep -q "^continue " "$DELEGATE_STATE/calls.log" && ! grep -q -- "--worker\|--hard" "$DELEGATE_STATE/calls.log"'
 fresh; plan "$A" '"worker":"sonnet"'; printf 'done\n' > "$SCRIPT/a"; chain DELEGATE_BUDGET=frugal
 check "a plan-level worker is every step's default" 'grep "^run " "$DELEGATE_STATE/calls.log" | grep -q -- "--worker sonnet"'
 fresh; plan '{"name":"a","spec":"docs/a.md","verify":"true","worker":"auto"}' '"worker":"opus","escalate":false'; printf 'done-but-verify-failed\n' > "$SCRIPT/a"; chain DELEGATE_BUDGET=balanced; rc=$?
 check "a step's own worker beats the plan's; the plan's escalate:false stops every ladder" '[ $rc -eq 3 ] && ! grep -q "^run .*--worker opus" "$DELEGATE_STATE/calls.log" && ! grep -q "^continue" "$DELEGATE_STATE/calls.log"'
 
-# e. Claude not configured: balanced behaves exactly as before (hard model, then stop)
+# e. Claude not configured: balanced has no rung above local, so it stops after the retries
 fresh; plan "$A"; printf 'done-but-verify-failed\ndone-but-verify-failed\ndone-but-verify-failed\n' > "$SCRIPT/a"
 env DELEGATE_LEDGER="$T/ledger.jsonl" DELEGATE_MODEL=m-n DELEGATE_MODEL_HARD=m-h DELEGATE_BUDGET=balanced python3 -I "$here/lib/chain.py" "$T/plan.json" > "$T/chain.out" 2> "$T/chain.err"; rc=$?
-check "balanced, Claude not configured: local, the hard model, stop; no Claude round" '[ $rc -eq 3 ] && [ "$(grep -c "^continue " "$DELEGATE_STATE/calls.log")" = 1 ] && ! grep -q -- "--worker" "$DELEGATE_STATE/calls.log"'
+check "balanced, Claude not configured: local, stop; no hard round, no Claude round" '[ $rc -eq 3 ] && [ "$(grep -c "^continue " "$DELEGATE_STATE/calls.log")" = 0 ] && ! grep -q -- "--worker\|--hard" "$DELEGATE_STATE/calls.log"'
 
 # f. the weekly cap in a chain
 mkled 6.00

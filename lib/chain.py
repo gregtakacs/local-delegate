@@ -90,9 +90,8 @@ Each step runs on the previous step's branch, so the last step's branch holds th
 slice, one commit per round. A step is accepted only when the harness status is `done`
 (the worker said done AND the verify command passed). Otherwise the chain sends the failure
 back into the same session (verify output tail, or what went wrong) up to `retries` times.
-A step still failing after its retries gets one last round in the same session on the hard model
-(`delegate continue --hard`), unless the plan sets `"escalate": false` or the two models are one;
-then the chain stops — exit 3. Every step starts on the normal model: `"hard": true` sets the verify
+A step still failing after its retries climbs the usage dial's ladder (below; the hard model is no
+rung) unless the plan sets `"escalate": false`; with no rung left the chain stops — exit 3. Every step starts on the normal model: `"hard": true` sets the verify
 level, not the model; `"xhigh": true` on a step or the plan starts it on the hard model. The chain
 also stops at once on `blocked` (a decision only
 the orchestrator can make). Re-running the same command resumes from the failed step:
@@ -135,9 +134,9 @@ A failing step's changes stay uncommitted in the checkout; re-running resumes it
 A step's worker. `"worker"` on a step (or the plan, as every step's default) is `auto` (the
 default), `local`, `local-hard`, `sonnet` or `opus`. `auto` is decided by the owner's usage dial
 (`delegate budget frugal|balanced|fast`, lib/route.py): frugal and balanced start local, fast starts
-on sonnet; a step that fails after its retries climbs one rung at a time (frugal: the hard model;
-balanced: the hard model, then one sonnet round; fast: one opus round) and then the chain stops, exit
-3. An explicit tier is never changed by the dial and never climbs past its own escalation. A step
+on sonnet; a step that fails after its retries, all spent on the level it started on, climbs one rung at a time
+(frugal: none; balanced: one sonnet round; fast: one opus round) and then the chain stops, exit 3.
+An explicit tier is never changed by the dial and never climbs. A step
 bound by a standing order (security boundaries, money, firmware, release signing, ...) names its
 tier and says why: `"worker": "opus", "why": "auth: token handling"`; `--check` refuses `local`,
 `local-hard` and `auto` on a step whose `why` names such an order. `DELEGATE_CLAUDE_WEEKLY_USD` caps
@@ -994,12 +993,6 @@ def recorded_tier(meta):
     return "local-hard" if meta.get("EFFORT") == "hard" else "local"
 
 
-def hard_model_differs():
-    """The hard model is a different model from the normal one (else a round on it is no escalation)."""
-    nm, hm = os.environ.get("DELEGATE_MODEL"), os.environ.get("DELEGATE_MODEL_HARD")
-    return not (nm and hm and nm == hm)
-
-
 def budget_stop(plan, st, rec, label, words):
     """Stop the chain, exit 3, step status `budget`: the spend and the cap in words, and what to do."""
     rec["status"] = "budget"
@@ -1204,14 +1197,13 @@ def run(plan):
             if cur_tier in route.CLAUDE_TIERS and budget_now().capped:
                 budget_stop(plan, st, rec, label, budget_now().cap_words())      # the spend moved: stop, say why
             if tries >= retries:
-                nxt, nwhy = route.next_rung(wk, budget_now(), cur_tier, hard_model_differs(),
+                nxt, nwhy = route.next_rung(wk, budget_now(), cur_tier,
                                             plan.get("escalate", True) is not False)
                 if nxt is None and nwhy.startswith("budget"):
                     budget_stop(plan, st, rec, label, nwhy[len("budget: "):])
                 if nxt is None:
                     print_status(plan)
-                    ran = ("" if not climbed else " and one round on the hard model" if climbed == ["local-hard"]
-                           else " and one round each on " + ", ".join(climbed))
+                    ran = "" if not climbed else " and one round each on " + ", ".join(climbed)
                     die(f"{label} still '{stt}' after {tries} retr{'y' if tries == 1 else 'ies'}"
                         f"{ran}: "
                         f"`delegate report {tid}`. Fix the spec or send feedback, then re-run the chain.", 3)
@@ -1223,8 +1215,7 @@ def run(plan):
                 rec["worker"] = nxt
                 save_state(plan, st)
                 note(f"{label}: {stt} after {tries} retr{'y' if tries == 1 else 'ies'} — one last "
-                     + ("round on the hard model, in the same session" if nxt == "local-hard"
-                        else f"round on {nxt} ({nwhy})"))
+                     f"round on {nxt} ({nwhy})")
             else:
                 tries += 1
                 note(f"{label}: {stt} — retry {tries}/{retries} in the same session")
