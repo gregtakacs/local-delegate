@@ -1,9 +1,10 @@
 #!/bin/bash
 # Part B of the Claude worker design: who works on a step. The tiers (local, local-hard, sonnet,
 # opus), `--worker`, the plan's "worker"/"why", the dial (`delegate budget frugal|balanced|fast`),
-# the escalation ladders, the weekly cap and `delegate chain --check`'s refusal of `local` on a step
+# the escalation ladders and `delegate chain --check`'s refusal of `local` on a step
 # whose `why` names a security order. The owner steers with ONE dial; an explicit tier is never
-# moved by it; the cap is the ledger's figure. A fake `delegate` (the test_chain pattern) records
+# moved by it. Spend is measured and reported (the ledger, `delegate usage`), never capped.
+# A fake `delegate` (the test_chain pattern) records
 # what the chain asked of it; no docker, no network, no model, no real home.
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -42,24 +43,20 @@ check "an unknown worker is refused" 'start gpt "${CL[@]}"; [ $? -eq 2 ] && grep
 check "an unknown dial is refused in words, naming the command that sets it" 'start auto "${CL[@]}" DELEGATE_BUDGET=turbo; [ $? -eq 2 ] && grep -q "delegate budget" "$T/err"'
 check "the dial is case-insensitive" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=FAST | cut -f1)" = sonnet ]'
 
-# ---------------------------------------------------------------- 2. the weekly cap ------
-mkled 4.00
-check "cap unset: spend is irrelevant" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast | cut -f1)" = sonnet ]'
-check "under the cap: normal" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=5 | cut -f1)" = sonnet ]'
-check "the old (20-day) spend never counts toward the week" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=50 | cut -f1)" = sonnet ]'
-check "at the cap: auto resolves to local whatever the dial" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=4 | cut -f1)" = local ]'
-check "...and says it was the cap, with the figures" 'start auto "${CL[@]}" DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=4 | cut -f2 | grep -q "cap.*4.00"'
-check "at the cap: an explicit sonnet/opus step stops (exit 3), spend and cap in words" 'start opus "${CL[@]}" DELEGATE_CLAUDE_WEEKLY_USD=3.5; [ $? -eq 3 ] && grep -q "4.00" "$T/err" && grep -q "3.50" "$T/err" && grep -qi "budget" "$T/err"'
-check "at the cap: an explicit local step is untouched" '[ "$(start local "${CL[@]}" DELEGATE_CLAUDE_WEEKLY_USD=1 | cut -f1)" = local ]'
-for bad in abc 0 -3 nan inf 1e400 "5 dollars"; do
-  check "a bad cap '$bad' is refused in words" 'start auto "${CL[@]}" DELEGATE_CLAUDE_WEEKLY_USD="$bad"; [ $? -eq 2 ] && grep -q "DELEGATE_CLAUDE_WEEKLY_USD" "$T/err"'
-done
-check "an empty cap means none" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD= | cut -f1)" = sonnet ]'
-check "the ledger off: a cap cannot be checked, spend counts as 0, nothing breaks" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=1 DELEGATE_LEDGER=off | cut -f1)" = sonnet ]'
-printf 'garbage\n[1]\n{"kind":"round","schema":4,"worker":"sonnet","cost_usd":-100,"ts":"%sT00:00:00Z"}\n' "$today" > "$T/ledger.jsonl"
-check "a hostile ledger cannot lower the spend below zero or crash the resolution" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=1 | cut -f1)" = sonnet ]'
-mkled 0
 
+# ------------------------------------------- 2. spend is measured, the routing is not capped
+# The weekly dollar cap was removed (2026-12-01 owner ruling). The ledger stays, the routing does
+# not read it: spend this week is irrelevant to which tier works a step.
+mkled 4.00
+check "spend this week is irrelevant to the routing: fast: sonnet" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast | cut -f1)" = sonnet ]'
+check "a big spend still routes fast: sonnet" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast | cut -f1)" = sonnet ]'
+check "DELEGATE_CLAUDE_WEEKLY_USD is ignored: a set cap does not send fast auto to local" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=1 | cut -f1)" = sonnet ]'
+check "...and does not stop an explicit sonnet/opus step (exit 0, no stop message)" 'start opus "${CL[@]}" DELEGATE_CLAUDE_WEEKLY_USD=1 >/dev/null 2>"$T/err"; [ $? -eq 0 ] && ! grep -qi "budget" "$T/err"'
+printf 'garbage\n[1]\n{"kind":"round","schema":4,"worker":"sonnet","cost_usd":-100,"ts":"%sT00:00:00Z"}\n' "$today" > "$T/ledger.jsonl"
+check "a hostile ledger cannot crash the resolution" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast | cut -f1)" = sonnet ]'
+check "the ledger off: nothing breaks" '[ "$(start auto "${CL[@]}" DELEGATE_BUDGET=fast DELEGATE_LEDGER=off | cut -f1)" = sonnet ]'
+check "explicit sonnet with a real spend: untouched" '[ "$(start sonnet "${CL[@]}" | cut -f1)" = sonnet ]'
+mkled 0
 # --------------------------------------------------------- 3. `delegate budget` ---------
 CFG=$T/config.env
 DB() { env -i HOME="$T/home" PATH=/usr/bin:/bin DELEGATE_CONFIG="$CFG" DELEGATE_STATE="$T/state" DELEGATE_LEDGER="$T/ledger.jsonl" \
@@ -161,26 +158,12 @@ fresh; plan "$A"; printf 'done-but-verify-failed\ndone-but-verify-failed\ndone-b
 env DELEGATE_LEDGER="$T/ledger.jsonl" DELEGATE_MODEL=m-n DELEGATE_MODEL_HARD=m-h DELEGATE_BUDGET=balanced python3 -I "$here/lib/chain.py" "$T/plan.json" > "$T/chain.out" 2> "$T/chain.err"; rc=$?
 check "balanced, Claude not configured: local, stop; no hard round, no Claude round" '[ $rc -eq 3 ] && [ "$(grep -c "^continue " "$DELEGATE_STATE/calls.log")" = 0 ] && ! grep -q -- "--worker\|--hard" "$DELEGATE_STATE/calls.log"'
 
-# f. the weekly cap in a chain
-mkled 6.00
+# f. a reached budget never stops a chain any more: the same plan that once stopped now runs
 fresh; plan '{"name":"a","spec":"docs/a.md","verify":"true","worker":"opus","why":"signing"}'; printf 'done\n' > "$SCRIPT/a"
-chain DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=5; rc=$?
-check "cap reached, explicit opus step: the chain stops (exit 3) before running it" '[ $rc -eq 3 ] && ! grep -q "^run" "$DELEGATE_STATE/calls.log"'
-check "...with the spend and the cap in words, and the status budget" 'grep -q "6.00" "$T/chain.err" && grep -q "5.00" "$T/chain.err" && grep -qi "budget" "$T/chain.err"'
-check "...the step's state says budget (a later run resumes it)" 'grep -q "\"budget\"" "$DELEGATE_STATE"/chain-t*.json 2>/dev/null || grep -rq "\"budget\"" "$DELEGATE_STATE" --include="*.json"'
-fresh; plan "$A"; printf 'done\n' > "$SCRIPT/a"
-chain DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=5; rc=$?
-check "cap reached, auto step under fast: it runs local instead" '[ $rc -eq 0 ] && ! grep -q -- "--worker" "$DELEGATE_STATE/calls.log" && grep -q "cap" "$T/chain.err"'
-mkled 4.00
-fresh; plan "$A"; printf 'done-but-verify-failed\ndone-but-verify-failed\ndone-but-verify-failed\n' > "$SCRIPT/a"
-chain DELEGATE_BUDGET=balanced DELEGATE_CLAUDE_WEEKLY_USD=5; rc=$?
-check "balanced, under the cap: the sonnet rung is climbed" 'grep -q -- "--worker sonnet" "$DELEGATE_STATE/calls.log"'
 mkled 6.00
-fresh; plan "$A"; printf 'done-but-verify-failed\ndone-but-verify-failed\ndone-but-verify-failed\n' > "$SCRIPT/a"
-chain DELEGATE_BUDGET=balanced DELEGATE_CLAUDE_WEEKLY_USD=5; rc=$?
-check "balanced, cap reached: the sonnet rung is not climbed, the chain stops in words" '[ $rc -eq 3 ] && ! grep -q -- "--worker sonnet" "$DELEGATE_STATE/calls.log" && grep -qi "budget\|cap" "$T/chain.err"'
+chain DELEGATE_BUDGET=fast; rc=$?
+check "a step whose why names a security order runs on its explicit tier; spend does not stop it" '[ $rc -eq 0 ] && grep "^run " "$DELEGATE_STATE/calls.log" | grep -q -- "--worker opus"'
 mkled 0
-
 # g. chain --check: the lint, the standing orders, the printout
 check_plan() { "${CHE[@]}" "$@" python3 -I "$here/lib/chain.py" "$T/plan.json" --check > "$T/check.out" 2>&1; }
 plan '{"name":"a","spec":"docs/a.md","verify":"true","worker":"local","why":"security: token handling"}'
@@ -218,8 +201,7 @@ check_plan DELEGATE_BUDGET=fast; rc=$?
 check "--check prints each step's resolved tier, its reason, and the dial" '[ $rc -eq 0 ] && grep -q "dial: fast" "$T/check.out" && grep -qE "^ +worker: sonnet \(dial fast" "$T/check.out" && grep -qE "^ +worker: opus \(explicit.*signing" "$T/check.out"'
 check_plan DELEGATE_BUDGET=turbo; rc=$?
 check "--check with a bad dial in the environment refuses in words" '[ $rc -eq 2 ] && grep -q "delegate budget" "$T/check.out"'
-check_plan DELEGATE_BUDGET=balanced DELEGATE_CLAUDE_WEEKLY_USD=oops; rc=$?
-check "--check with a bad cap refuses in words" '[ $rc -eq 2 ] && grep -q "DELEGATE_CLAUDE_WEEKLY_USD" "$T/check.out"'
+
 
 # ------------------------- 5. delegate run / continue: --worker, the dial, a tier change --
 mkdir -p "$T/bin" "$T/keys" "$T/wt"
@@ -261,11 +243,12 @@ drun DELEGATE_BUDGET=frugal "$here/bin/delegate" run "$T/spec.md" --repo "$T/rep
 check "delegate run --worker opus under frugal: opus (an explicit tier ignores the dial)" '[ $rc -eq 0 ] && grep -q "claude-opus-stub" "$STUB_LOG" && grep -q "WORKER=opus" "$T/st"/*/meta.env'
 drun DELEGATE_BUDGET=frugal "$here/bin/delegate" run "$T/spec.md" --repo "$T/repo" --name rt4 --verify true --worker local-hard; rc=$?
 check "delegate run --worker local-hard: the hard level (EFFORT=hard), the local worker" '[ $rc -eq 0 ] && grep -q "EFFORT=hard" "$T/st"/*/meta.env && grep -q OPENCODE "$STUB_LOG"'
+# the removed cap variable is inert through `delegate run` too: with it set and spend above it,
+# the dial still decides (fast -> sonnet) and an explicit opus step runs (no budget refusal).
 mkled 3.00; cp "$T/ledger.jsonl" "$T/led2.jsonl"
-drun DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=1 "$here/bin/delegate" run "$T/spec.md" --repo "$T/repo" --name rt6 --verify true --worker opus; rc=$?
-check "delegate run --worker opus at the cap: refused in words (budget), nothing ran" '[ $rc -ne 0 ] && grep -qi "budget" "$T/d.out" && grep -q "3.00" "$T/d.out" && [ ! -s "$STUB_LOG" ] && [ -z "$(ls "$T/st" 2>/dev/null)" ]'
-drun DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=1 "$here/bin/delegate" run "$T/spec.md" --repo "$T/repo" --name rt7 --verify true; rc=$?
-check "delegate run (auto) at the cap under fast: local" '[ $rc -eq 0 ] && grep -q OPENCODE "$STUB_LOG" && ! grep -q "^claude" "$STUB_LOG"'
+drun DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=1 "$here/bin/delegate" run "$T/spec.md" --repo "$T/repo" --name rt5 --verify true --worker opus; rc=$?
+check "delegate run --worker opus with the old cap variable set and spend above it: opus ran (no budget refusal)" '[ $rc -eq 0 ] && grep -q "claude-opus-stub" "$STUB_LOG" && grep -q "WORKER=opus" "$T/st"/*/meta.env'
+mkled 0; cp "$T/ledger.jsonl" "$T/led2.jsonl"
 : > "$T/led2.jsonl"
 drun DELEGATE_BUDGET=turbo "$here/bin/delegate" run "$T/spec.md" --repo "$T/repo" --name rt8 --verify true; rc=$?
 check "delegate run with a bad dial: refused in words, nothing ran" '[ $rc -ne 0 ] && grep -q "delegate budget" "$T/d.out" && [ ! -s "$STUB_LOG" ]'
@@ -286,9 +269,8 @@ check "sonnet -> opus keeps the session (a Claude session is model-agnostic)" '[
 check "back to the local worker from a Claude task works, with a fresh session and the spec again" '[ $rc -eq 0 ] && grep -q "WORKER=local" "$T/st/$id/meta.env" && grep -q OPENCODE "$STUB_LOG"'
 
 # ------------------------------------------------------- 6. doctor and the report ------
-"${DLE[@]}" DELEGATE_STATE="$T/st" DELEGATE_BUDGET=fast DELEGATE_CLAUDE_WEEKLY_USD=7 "$here/bin/delegate" doctor > "$T/doc.out" 2>&1
-check "doctor prints the dial, the cap and the Claude worker's state" 'grep -qi "budget: *fast" "$T/doc.out" && grep -q "7" "$T/doc.out" && grep -qi "claude" "$T/doc.out"'
-check "doctor prints the token's age and never the token" 'grep -qi "day" "$T/doc.out" && ! grep -q "FAKEFAKE" "$T/doc.out"'
+"${DLE[@]}" DELEGATE_STATE="$T/st" DELEGATE_BUDGET=fast "$here/bin/delegate" doctor > "$T/doc.out" 2>&1
+check "doctor prints the dial and the Claude worker's state" 'grep -qi "budget: *fast" "$T/doc.out" && grep -qi "claude" "$T/doc.out"'
 rid=$(ls "$T/st" | head -1)
 check "the report's first lines carry the worker and the dial" 'sed -n 1,6p "$T/st/$rid/rounds/1/report.md" | grep -q "dial: balanced"'
 

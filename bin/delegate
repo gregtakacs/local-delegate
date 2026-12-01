@@ -8,7 +8,7 @@
 set -euo pipefail
 
 DELEGATE_HOME=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
-VERSION=0.9.20
+VERSION=0.9.21
 
 die()  { echo "delegate: $*" >&2; exit 1; }
 warn() { echo "delegate: $*" >&2; }
@@ -879,7 +879,6 @@ cmd_budget() {
     0)
       local d; d=$(budget_dial)
       echo "budget: $d"
-      [ -z "${DELEGATE_CLAUDE_WEEKLY_USD:-}" ] || echo "weekly cap: \$$DELEGATE_CLAUDE_WEEKLY_USD (this week's Claude-worker spend: delegate usage --week)"
       echo "set it with: delegate budget frugal | balanced | fast" ;;
     1)
       case "${1,,}" in
@@ -918,8 +917,8 @@ PYB
   esac
 }
 # route_start WORKER [--xhigh]: the tier a step starts on, as "TIER<TAB>REASON" (lib/route.py). A
-# refusal (a bad dial or cap, an explicit Claude tier that is not configured, the weekly cap reached)
-# prints its words and returns its exit code (2 / 3).
+# refusal (a bad dial, an explicit Claude tier that is not configured) prints its words and returns
+# exit 2.
 route_start() {
   DELEGATE_STATE=$DELEGATE_STATE DELEGATE_LEDGER=$DELEGATE_LEDGER python3 -I "$DELEGATE_HOME/lib/route.py" start --worker "$@"
 }
@@ -2673,7 +2672,7 @@ cmd_doctor() {
   echo "worktrees:$DELEGATE_WORKTREES"
   local bd
   if bd=$(budget_dial 2>&1); then
-    echo "budget:   $bd   (the usage dial; delegate budget frugal | balanced | fast)${DELEGATE_CLAUDE_WEEKLY_USD:+   weekly cap: \$$DELEGATE_CLAUDE_WEEKLY_USD}"
+    echo "budget:   $bd   (the usage dial; delegate budget frugal | balanced | fast)"
   else echo "budget:   PROBLEM: ${bd#delegate: }"; ok=0; fi
   if [ -n "$DELEGATE_CLAUDE_TOKEN_FILE$DELEGATE_CLAUDE_SONNET$DELEGATE_CLAUDE_OPUS" ]; then
     # the Claude workers: the token file's state and age (never its contents), the model ids

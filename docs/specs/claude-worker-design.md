@@ -91,15 +91,10 @@ The owner steers by saying it: "I'm at 60% with two days left" is `delegate budg
 room, go fast this week" is `fast`. An explicit tier in a plan (standing order, or the orchestrator's
 judgment written down with its reason) is never changed by the dial.
 
-### B.3 The weekly cap (optional)
+Rulings: 2026-12-01 owner: the weekly dollar cap is removed; Claude workers run on the subscription,
+so spend is measured (`delegate usage`) but not capped.
 
-`DELEGATE_CLAUDE_WEEKLY_USD` (unset: no cap). When this week's Claude-worker spend from the ledger
-reaches it, `auto` steps resolve to `local` whatever the dial, and an explicit `sonnet`/`opus` step
-stops the chain (exit 3, status `budget`) with the spend and the cap in words, so the owner decides.
-Claude Code's own plan percentage is not readable by a program; the cap is the ledger's figure, and
-the dial is how the owner applies what he sees on his usage page.
-
-### B.4 How an orchestrator uses it
+### B.3 How an orchestrator uses it
 
 - A Claude main session or a `delegate-lead` writes plans with `"worker": "auto"` on ordinary steps and
   an explicit tier only where a standing order or a stated judgment requires it (the reason in `why`).
@@ -117,14 +112,14 @@ the dial is how the owner applies what he sees on his usage page.
    text, tool failures, session id, usage; hostile cases (truncated stream, unknown event types, a
    STATUS line inside a tool result, huge lines, non-UTF-8).
 3. **ledger and `delegate usage`**.
-4. **tiers, the dial, escalation, the cap**: CLI `--worker`, plan `"worker"`/`"why"`, chain resolution
+4. **tiers, the dial, escalation**: CLI `--worker`, plan `"worker"`/`"why"`, chain resolution
    and printing, `budget` subcommand, `chain --check` rule for security `why`s.
-5. **skill and docs**: SKILL.md (Phase 2 line, B.4), reference.md, harnesses.md, config.example.env.
+5. **skill and docs**: SKILL.md (Phase 2 line, B.3), reference.md, harnesses.md, config.example.env.
 
 ## Owner questions (picks marked)
 
 1. Default dial: **balanced** (picked) or frugal.
-2. Cap unit: **USD from the CLI's cost figure** (picked) or tokens.
+2. Cap unit: removed 2026-12-01 (was: USD from the CLI's cost figure).
 3. The `fast` dial's first tier: **sonnet** (picked) or opus.
 4. Token: **`claude setup-token` file** (picked) rather than mounting the interactive login.
 
@@ -139,9 +134,9 @@ host, as the owner, with a forced environment. So, written as a spec for the hub
    the broker's delegate child reads it from there and delegate mounts it into the worker sandbox only.
    The broker must not forward any `CLAUDE_*` variable or token path from the container.
 2. **Tier per request:** the broker's request grammar lets `--worker local|local-hard|sonnet|opus|auto`
-   through on `run`/`continue`, and chain plans keep their `"worker"`/`"why"` keys. Standing orders and
-   the weekly cap are enforced by delegate on the host, so the broker only passes the word.
-3. **The dial is the owner's, host-only:** `DELEGATE_BUDGET` and `DELEGATE_CLAUDE_WEEKLY_USD` join the
+   through on `run`/`continue`, and chain plans keep their `"worker"`/`"why"` keys. Standing orders
+   are enforced by delegate on the host, so the broker only passes the word.
+3. **The dial is the owner's, host-only:** `DELEGATE_BUDGET` joins the
    broker's forced environment (read from the host config, never from the request or the container),
    and `delegate budget` is not a verb the broker accepts from a project.
 4. **Usage:** `delegate usage` through the broker answers for that project's tasks only.

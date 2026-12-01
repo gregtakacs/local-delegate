@@ -9,6 +9,14 @@ only harness specifics are here.
 Read with `Read` (offset/limit); edit in place with `Edit`; create a file with `Write`; run shell
 with `Bash`; plan with the todo tool; hand a slice to a worker with `Task`. One change per call.
 
+## Usage pacing (core §0.3)
+
+The person aims for about 14% of their weekly Claude allowance per day; you cannot see it, so use
+the figures they give you. Pick a Claude agent's model by the job: Haiku for searches, sweeps and
+mechanical checks; Sonnet for implementation from a clear spec, tests and routine reviews; Opus only
+for money, auth and access control, firmware flash paths, security reviews, design, and
+unknown-cause debugging. "Large" means likely to pass about 300k tokens.
+
 ## Edit cap — exempt
 
 Claude Code enforces no payload cap here. The core's grow-don't-one-shot hygiene is style advice

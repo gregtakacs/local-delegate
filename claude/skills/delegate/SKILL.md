@@ -160,9 +160,7 @@ and runs the chain itself.
   type, motion, sound) stays with Claude in the orchestrating session; the plumbing around it may go
   to any worker. The chain prints each step's tier and the reason (standing order, dial,
   escalation) and the dial in every summary; `delegate usage --week` shows what the Claude workers
-  spent. With `DELEGATE_CLAUDE_WEEKLY_USD` set, a reached cap sends `auto` steps local and stops an
-  explicit `sonnet`/`opus` step with status `budget` (exit 3): that stop is the owner's decision,
-  not yours to route around.
+  spent — spend is measured, never capped.
 - **Every step runs on the normal model.** A step spends its retries on the model it started on,
   then climbs the dial's ladder: under `balanced`, one Sonnet round, then the chain stops
   (`"escalate": false` turns the climb off). The high-effort model is never a rung: measured no

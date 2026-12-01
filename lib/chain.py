@@ -139,9 +139,9 @@ on sonnet; a step that fails after its retries, all spent on the level it starte
 An explicit tier is never changed by the dial and never climbs. A step
 bound by a standing order (security boundaries, money, firmware, release signing, ...) names its
 tier and says why: `"worker": "opus", "why": "auth: token handling"`; `--check` refuses `local`,
-`local-hard` and `auto` on a step whose `why` names such an order. `DELEGATE_CLAUDE_WEEKLY_USD` caps
-the Claude workers' spend over the last seven days (the ledger's figure): reached, `auto` steps run
-local and an explicit sonnet/opus step stops the chain with status `budget` (exit 3). The chain
+`local-hard` and `auto` on a step whose `why` names such an order. Nothing caps the Claude workers'
+spend (they run on the owner's subscription): the ledger measures it, `delegate usage` shows it, and
+the dial is the owner's one control. The chain
 prints each step's tier and the reason, and the dial in every summary.
 
 Nothing here reviews code. That is the orchestrator's job, once, at the end of the slice.
@@ -561,7 +561,7 @@ def lint_workers(plan):
 
 
 def budget_now():
-    """The dial, the cap and this week's spend as of now (the ledger moves while a chain runs)."""
+    """The dial and the configured tiers as of now (what a resolution needs)."""
     return route.Budget()
 
 
@@ -583,8 +583,7 @@ def check_plan(plan):
     only: `--check`'s exit code does not change, and nothing is refused."""
     steps = plan["steps"]
     bud = budget_now()
-    print(f"  dial: {bud.dial}" + (f"   weekly cap: ${bud.cap:.2f} (spent ${bud.spent:.2f} this week)"
-                                   if bud.cap is not None else ""))
+    print(f"  dial: {bud.dial}")
     if len(steps) > 1 and all(bool(s.get("hard")) for s in steps):
         print("  warning: every step is marked hard: hard is for steps that guard a boundary or "
               "carry real algorithmic difficulty; routine steps (UI plumbing, tests, docs, "
@@ -993,15 +992,6 @@ def recorded_tier(meta):
     return "local-hard" if meta.get("EFFORT") == "hard" else "local"
 
 
-def budget_stop(plan, st, rec, label, words):
-    """Stop the chain, exit 3, step status `budget`: the spend and the cap in words, and what to do."""
-    rec["status"] = "budget"
-    save_state(plan, st)
-    print_status(plan)
-    die(f"{label}: stopped on budget: {words}. Raise DELEGATE_CLAUDE_WEEKLY_USD, wait for the week to roll over, "
-        f"or give the step a different worker; then re-run the chain.", 3)
-
-
 def run(plan):
     retries = int(plan.get("retries", 2))
     common = []
@@ -1090,8 +1080,7 @@ def run(plan):
             why_tier = "the task's own tier"
         rec = st["steps"].setdefault(s["name"], {})
         if cur_tier is None:
-            budget_stop(plan, st, rec, label, why_tier[len("budget: "):]) if why_tier.startswith("budget") \
-                else die(f"{label}: {why_tier}", 2)
+            die(f"{label}: {why_tier}", 2)
         if cur_tier != "local":        # a local step's record stays exactly as it always was
             rec["worker"] = cur_tier
         note(f"{label}: worker {cur_tier} ({why_tier}{'; ' + s['why'] if s.get('why') else ''})")
@@ -1194,13 +1183,9 @@ def run(plan):
                                  for p in named), 3)
             escalate = False
             round_args = ["--hard"] if cur_tier == "local-hard" else []
-            if cur_tier in route.CLAUDE_TIERS and budget_now().capped:
-                budget_stop(plan, st, rec, label, budget_now().cap_words())      # the spend moved: stop, say why
             if tries >= retries:
                 nxt, nwhy = route.next_rung(wk, budget_now(), cur_tier,
                                             plan.get("escalate", True) is not False)
-                if nxt is None and nwhy.startswith("budget"):
-                    budget_stop(plan, st, rec, label, nwhy[len("budget: "):])
                 if nxt is None:
                     print_status(plan)
                     ran = "" if not climbed else " and one round each on " + ", ".join(climbed)

@@ -20,17 +20,14 @@ its spec is its instruction.
    for.
 2. **Delegate by default.** Implementation worth delegating goes to the local delegate worker: the
    worker designs the slice and types the code, you orchestrate, review and verify (the delegate
-   skill is the procedure; re-read it when you use it). Do it yourself or with Claude agents only
+   skill is the procedure; re-read it when you use it). Do it yourself or with your own subagents only
    when it is design or audiovisual work (looks, layouts, art, motion, sound), security-sensitive
-   (a Claude lead), under about 30 lines, an unknown-cause bug, or when the person says so. When
+   (a lead agent of your own), under about 30 lines, an unknown-cause bug, or when the person says so. When
    you do not delegate, say why in one line before you start.
-3. **Pace the person's Claude usage.** They aim for about 14% of their weekly Claude allowance per
-   day; you cannot see it, so use the figures they give you. Pick a Claude agent's model by the
-   job: Haiku for searches, sweeps and mechanical checks; Sonnet for implementation from a clear
-   spec, tests and routine reviews; Opus only for money, auth and access control, firmware flash
-   paths, security reviews, design, and unknown-cause debugging. Ask before starting an agent
-   likely to pass about 300k tokens, or several agents at once, and say what each one is for and
-   on which model.
+3. **Pace the person's paid-model usage.** When your own subagents run on an allowance the person
+   pays for, spend it like their money: pick each subagent's model by the job, cheapest that can do
+   it, and ask before starting one likely to be large, or several at once, saying what each one is
+   for and on which model. Your harness adapter gives the person's figures and the model tiers.
 
 ## 1. Finish the job before you answer
 

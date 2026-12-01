@@ -115,7 +115,7 @@ Whatever harness you are, write `"worker": "auto"` on ordinary steps and let the
 (security boundaries, money, firmware, release signing) and say why in `"why"`. Never choose from
 your own guess about his Claude budget. `delegate chain PLAN --check` prints each step's tier and
 refuses `local` on a step whose `why` names a security order; `delegate usage --week` shows what
-the Claude workers spent. See [reference.md](reference.md#claude-workers---worker-sonnet--opus-the-dial-and-the-cap).
+the Claude workers spent. See [reference.md](reference.md#claude-workers---worker-sonnet--opus-and-the-dial).
 
 ## 4. Grants and safety don't depend on the orchestrator
 

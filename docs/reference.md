@@ -113,7 +113,7 @@ tool call, both streaming and non-streaming**. It fails if the call comes back a
 trusting any agent on the endpoint. When the hard level has its own endpoints or key, doctor picks
 and probes it too, with its own key and `DELEGATE_MODEL_HARD`, on an `endpoint (hard):` line.
 
-### Claude workers: `--worker sonnet | opus`, the dial and the cap
+### Claude workers: `--worker sonnet | opus` and the dial
 
 A step can be worked by Claude Code instead of the self-hosted worker model: same worktree, read-only `.git`,
 filtered egress, grants, harness rules, verify, rounds, `continue` and chains. Four **tiers**:
@@ -127,8 +127,8 @@ block, scope gate, verify retries, nudges, `report`, `diff`, `peek`, `stop` and 
 unchanged: `lib/report.py` reads Claude's stream-json beside opencode's events.
 
 Configuration (`config.example.env`): `DELEGATE_CLAUDE_TOKEN_FILE`, `DELEGATE_CLAUDE_SONNET`,
-`DELEGATE_CLAUDE_OPUS` (the model ids are config, never code), `DELEGATE_BUDGET`,
-`DELEGATE_CLAUDE_WEEKLY_USD`. The worker image carries Claude Code at a pinned version
+`DELEGATE_CLAUDE_OPUS` (the model ids are config, never code), `DELEGATE_BUDGET`.
+The worker image carries Claude Code at a pinned version
 (`CLAUDE_CODE_VERSION` in `worker/Dockerfile`, with the registry's integrity hash; the build
 refuses a mismatch, and the box never self-updates).
 
@@ -150,7 +150,8 @@ being set also adds `api.anthropic.com` to the egress allowlist.
 
 **Routing: who works a step.** An `auto` step is decided by the **dial**, one setting printed by
 `doctor`, at the top of every report and in every chain summary (`delegate budget [frugal | balanced
-| fast]` shows or sets it in the config):
+| fast]` shows or sets it in the config). Spend is measured and reported (`delegate usage`), never
+capped: there is no cap setting; what the dial says is what runs.
 
 | Dial | An `auto` step starts on | When it fails (after its retries) |
 |---|---|---|
@@ -171,12 +172,10 @@ and why. A tier change in a retry is `delegate continue ID --worker TIER`: betwe
 and a Claude worker the session cannot carry over, so that round starts a fresh session and is
 given the specification again; sonnet to opus keeps the session.
 
-**The weekly cap (optional).** `DELEGATE_CLAUDE_WEEKLY_USD` (unset: no cap) is compared with the
-Claude workers' spend over the last seven UTC days, from the ledger's `cost_usd`. Reached, `auto`
-steps run `local` whatever the dial, no Claude rung is climbed, and an explicit `sonnet`/`opus`
-step stops the chain (exit 3, step status `budget`) with the spend and the cap in words. Claude
-Code's own plan percentage is not readable by a program: the cap is the ledger's figure, and the
-dial is how you apply what you see on your usage page.
+**Spend, not caps.** The Claude workers run on the owner's Claude subscription, so nothing caps
+them: the ledger records each Claude round's `cost_usd` and `delegate usage` shows what they spent,
+while Claude Code's own plan percentage is not readable by a program. The dial is how you apply what
+you see on your usage page.
 
 **What it cost: `delegate usage [--week | --since YYYY-MM-DD] [--json]`.** The Claude workers' spend
 by day, task and slice (chain), from the ledger. Every round row gains `worker` (the tier) and, for
@@ -966,7 +965,7 @@ lib/report.py                 events.jsonl + git + verify -> report.md / report.
 lib/ledger.py                 the telemetry ledger: JSONL protocol, R4 timeline derivation
 lib/taskstate.py              one read-only task state -> `top`, `list`, `chain` (and a CLI)
 lib/probe.py                  tool-calling probe used by doctor
-lib/route.py                  who works a step: tiers, the usage dial, the weekly cap
+lib/route.py                  who works a step: tiers and the usage dial
 lib/claude-token.py           the Claude token file: validate, scrub from logs, age
 lib/delegate-claude.sh        how a Claude worker is started (fixed flags, rules, --resume)
 lib/render-opencode-config.py DELEGATE_* env -> opencode.json (one provider, key by file)
