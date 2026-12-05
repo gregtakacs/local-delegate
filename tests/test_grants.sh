@@ -118,6 +118,13 @@ out=$(grant_lock 2>&1); check "a second live task is refused, with the holder na
 rmdir "$T/state/task-a/lock"
 grant_lock; check "a stale lock (holder not running) is taken over" grep -qx task-b "$DELEGATE_STATE/locks/bench-1/owner"
 grant_unlock; check "unlock releases only our own lock" test ! -e "$DELEGATE_STATE/locks/bench-1"
+# a lease:<who> owner (another tool's time-boxed lease on the same key) blocks until its $d/until passes
+mkdir -p "$DELEGATE_STATE/locks/bench-1"; echo "lease:somebody" > "$DELEGATE_STATE/locks/bench-1/owner"
+echo $(( $(date +%s) + 600 )) > "$DELEGATE_STATE/locks/bench-1/until"
+out=$(grant_lock 2>&1); check "a live lease on the key refuses the task, naming the holder" grep -q 'leased by somebody' <<< "$out"
+echo $(( $(date +%s) - 5 )) > "$DELEGATE_STATE/locks/bench-1/until"
+grant_lock; check "an expired lease is taken over" grep -qx task-b "$DELEGATE_STATE/locks/bench-1/owner"
+grant_unlock
 
 # ---- 5b. no task (doctor's probe) and a task from before grants (exec, verify, continue)
 eval "$(fn ensure_grants)"; eval "$(fn grants_resolve_args)"; eval "$(fn grant_net)"; eval "$(fn grant_allow)"; eval "$(fn grant_reads)"

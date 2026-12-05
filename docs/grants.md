@@ -96,6 +96,9 @@ http = "http://192.168.1.50/api/status"   # reachable or not (host mode only)
 - **`lock`:** an exclusive key under `$DELEGATE_STATE/locks/grant-<key>`, taken at run start and
   released at the end, with the same stale-lock handling as today's orb lock. A second task asking
   for the same key fails at once with the holder's id.
+  Another tool may share a key by making the lock directory itself, writing `lease:<who>` into
+  `owner` and an epoch-seconds expiry into `until`: a task is refused while that lease is live and
+  takes it over once it has expired.
 - **`brief`:** appended verbatim to the round prompt under "Access this task has". `$VAR`s from
   the grant's `env` are expanded.
 - **`probe`:** the existing serial check (attached, free, or held by which process; never kill
