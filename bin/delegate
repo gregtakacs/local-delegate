@@ -605,9 +605,17 @@ grant_lock() {
     d="$DELEGATE_STATE/locks/$key"; mkdir -p "$DELEGATE_STATE/locks"
     if ! mkdir "$d" 2>/dev/null; then
       owner=$(cat "$d/owner" 2>/dev/null || true)
-      if [ -n "$owner" ] && [ "$owner" != "$ID" ] && [ -d "$DELEGATE_STATE/$owner/lock" ]; then
-        die "$label is in use by task $owner; one task at a time holds lock '$key'"
-      fi
+      case "$owner" in
+        lease:*)  # a person's or tool's time-boxed lease, not a task: live until $d/until (epoch seconds)
+          until=$(cat "$d/until" 2>/dev/null || true)
+          if [[ "$until" =~ ^[0-9]+$ ]] && [ "$until" -gt "$(date +%s)" ]; then
+            die "$label is leased by ${owner#lease:} until $(date -d "@$until" +%H:%M); one holder at a time takes lock '$key'"
+          fi ;;
+        *)
+          if [ -n "$owner" ] && [ "$owner" != "$ID" ] && [ -d "$DELEGATE_STATE/$owner/lock" ]; then
+            die "$label is in use by task $owner; one task at a time holds lock '$key'"
+          fi ;;
+      esac
     fi
     printf '%s\n' "$ID" > "$d/owner"
   done < <(grants_py locks "$(grants_file)")
